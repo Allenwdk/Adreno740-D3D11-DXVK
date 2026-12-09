@@ -522,21 +522,21 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
     s->cbBytecode     = 0;
     s->u.pDeviceChild = NULL;
     s->cookie         = (UINT64)InterlockedIncrement64(&pD->nextShaderCookie);
-    /* ID3D11Device1::CreateGeometryShaderWithStreamOutput mandates
-     * non-NULL bytecode; SO-alias shaders (no bytecode, decls only) have
-     * no equivalent. */
-    if (!pArgs->pShaderCode) {
-        TR_LOG("CreateGSWithSO: NULL pShaderCode (SO-alias shader unsupported)");
-        tritonSetError(pD, E_NOTIMPL);
-        return;
-    }
+    /* D3D11 CreateGeometryShaderWithStreamOutput with a VS/DS (no GS) passes
+     * pShaderCode == NULL to the DDI to create an SO-alias passthrough GS.
+     * Synthesize a minimal vs_5_0 container carrying the stage output
+     * signature (from pSigsRaw or pOutputStreamDecl) so DXVK's
+     * createPassthroughGs builds a valid Vulkan XFB passthrough GS. */
     if (pArgs->NumEntries > D3D11_SO_STREAM_COUNT * D3D11_SO_OUTPUT_COMPONENT_COUNT) {
         TR_LOG("CreateGSWithSO: NumEntries %u exceeds SO decl cap", pArgs->NumEntries);
         tritonSetError(pD, E_INVALIDARG);
         return;
     }
+    if (pArgs->NumEntries && !pArgs->pOutputStreamDecl) {
+        tritonSetError(pD, E_INVALIDARG);
+        return;
+    }
 
-    const SIZE_T cbTokens = tritonShaderTokenBytes(pArgs->pShaderCode);
     TritonStageSigs sigs;
     tritonUnpackSigs(pSigsRaw, FALSE, &sigs);
 
@@ -547,12 +547,63 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
         return;
     }
 
+    static const UINT kSoAliasVsTokens[3] = {
+        0x00010050u, /* PROG_VS (1 << 16) | SM 5.0 */
+        3u,          /* total DWORDs */
+        0x0100003Eu  /* length=1 | SM4_OP_RET (62) */
+    };
+
+    const UINT *pTokens   = pArgs->pShaderCode ? pArgs->pShaderCode : kSoAliasVsTokens;
+    const SIZE_T cbTokens = pArgs->pShaderCode ? tritonShaderTokenBytes(pArgs->pShaderCode)
+                                               : sizeof(kSoAliasVsTokens);
+    const void *pInSigs   = pArgs->pShaderCode ? sigs.pIn  : NULL;
+    UINT        cInSigs   = pArgs->pShaderCode ? sigs.cIn  : 0u;
+    const void *pOutSigs  = sigs.pOut;
+    UINT        cOutSigs  = sigs.cOut;
+    UINT        sigStride = tritonSigStride(pD);
+    enum { SO_ALIAS_REGISTER_COUNT = D3D11_SO_OUTPUT_COMPONENT_COUNT / 4 };
+    D3D11_1DDIARG_SIGNATURE_ENTRY synthOut[SO_ALIAS_REGISTER_COUNT] = {0};
+
+    if (!pArgs->pShaderCode) {
+        TR_LOG_LIMITED("CreateGSWithSO: SO-alias (NULL pShaderCode) cIn=%u cOut=%u entries=%u",
+                       sigs.cIn, sigs.cOut, pArgs->NumEntries);
+        if (cOutSigs == 0 && sigs.cIn > 0) {
+            pOutSigs = sigs.pIn;
+            cOutSigs = sigs.cIn;
+        } else if (cOutSigs == 0 && pArgs->NumEntries > 0) {
+            /* A VS/DS has one output stream. Combine repeated SO captures
+             * of a register into a single signature entry. */
+            UINT sigIndex[SO_ALIAS_REGISTER_COUNT] = {0};
+            for (UINT i = 0; i < pArgs->NumEntries; ++i) {
+                const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *src =
+                    &pArgs->pOutputStreamDecl[i];
+                UINT reg = src->RegisterIndex;
+                BYTE mask = src->RegisterMask & 0xFu;
+                if (reg == 0xFFFFFFFFu || mask == 0)
+                    continue;
+                if (src->Stream != 0 || reg >= SO_ALIAS_REGISTER_COUNT) {
+                    tritonSetError(pD, E_INVALIDARG);
+                    return;
+                }
+                if (sigIndex[reg] == 0) {
+                    D3D11_1DDIARG_SIGNATURE_ENTRY *entry = &synthOut[cOutSigs];
+                    entry->Register = reg;
+                    entry->RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_FLOAT32;
+                    sigIndex[reg] = ++cOutSigs;
+                }
+                synthOut[sigIndex[reg] - 1u].Mask |= mask;
+            }
+            pOutSigs  = synthOut;
+            sigStride = sizeof(synthOut[0]);
+        }
+    }
+
     SIZE_T cbDxbc = 0;
-    void *pDxbc = tritonBuildDxbc(pArgs->pShaderCode, cbTokens,
-                                   sigs.pIn,  sigs.cIn,
-                                   sigs.pOut, sigs.cOut,
+    void *pDxbc = tritonBuildDxbc(pTokens, cbTokens,
+                                   pInSigs,  cInSigs,
+                                   pOutSigs, cOutSigs,
                                    NULL, 0,
-                                   tritonSigStride(pD),
+                                   sigStride,
                                    &cbDxbc);
     if (!pDxbc) {
         TR_LOG("CreateGSWithSO: tritonBuildDxbc failed");
