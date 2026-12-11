@@ -139,6 +139,7 @@ static void tritonCreateShaderCommon(D3D10DDI_HDEVICE hDevice, TRITON_SHADER_KIN
     s->pBytecode      = NULL;
     s->cbBytecode     = 0;
     s->u.pDeviceChild = NULL;
+    s->pSoAlias       = NULL;
     s->cookie         = (UINT64)InterlockedIncrement64(&pD->nextShaderCookie);
 
     const SIZE_T cbTokens = tritonShaderTokenBytes(pShaderCode);
@@ -265,7 +266,36 @@ tritonDestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!s) return;
-    if (pD && pD->pCurrentVS == s) pD->pCurrentVS = NULL;
+    if (pD) {
+        if (pD->pCurrentVS == s) {
+            pD->pCurrentVS = NULL;
+            if (pD->pCurrentGS && pD->pCurrentGS->pSoAlias)
+                pD->soAliasDirty = TRUE;
+        }
+        if (pD->pCurrentDS == s) {
+            pD->pCurrentDS = NULL;
+            if (pD->pCurrentGS && pD->pCurrentGS->pSoAlias)
+                pD->soAliasDirty = TRUE;
+        }
+        if (pD->pCurrentGS == s) {
+            pD->pCurrentGS = NULL;
+            pD->soAliasDirty = FALSE;
+        }
+    }
+    if (s->pSoAlias) {
+        for (UINT i = 0; i < s->pSoAlias->cacheCount; ++i) {
+            if (s->pSoAlias->cache[i].pGS) {
+                ID3D11GeometryShader_Release(s->pSoAlias->cache[i].pGS);
+                s->pSoAlias->cache[i].pGS = NULL;
+            }
+        }
+        if (s->pSoAlias->pDecls) {
+            HeapFree(GetProcessHeap(), 0, s->pSoAlias->pDecls);
+            s->pSoAlias->pDecls = NULL;
+        }
+        HeapFree(GetProcessHeap(), 0, s->pSoAlias);
+        s->pSoAlias = NULL;
+    }
     if (s->u.pDeviceChild) { ID3D11DeviceChild_Release(s->u.pDeviceChild); s->u.pDeviceChild = NULL; }
     if (s->pBytecode)      { HeapFree(GetProcessHeap(), 0, s->pBytecode);  s->pBytecode = NULL; }
     s->cbBytecode = 0;
@@ -282,6 +312,8 @@ tritonVsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
     ID3D11DeviceContext1_VSSetShader(pD->pCtx1, vs, NULL, 0);
     pD->pBoundReconVS = NULL;
     pD->pCurrentVS = s;
+    if (pD->pCurrentGS && pD->pCurrentGS->pSoAlias)
+        pD->soAliasDirty = TRUE;
     TR_SHADER_DIAG("VS dev=%p shader=%p cookie=%llu", pD, s,
         s ? (unsigned long long)s->cookie : 0);
     tritonResolveInputLayout(pD);
@@ -307,6 +339,16 @@ tritonGsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
+    pD->pCurrentGS = s;
+    if (s && s->pSoAlias) {
+        /* Defer pass-through GS resolution until draw time so transient
+         * state transitions (setting GS before VS/DS or switching VS before
+         * unbinding GS) never trigger spurious compiles against mismatched
+         * shader output signatures. */
+        pD->soAliasDirty = TRUE;
+        return;
+    }
+    pD->soAliasDirty = FALSE;
     ID3D11DeviceContext1_GSSetShader(pD->pCtx1,
         (s && s->u.pGS) ? s->u.pGS : NULL, NULL, 0);
 }
@@ -329,6 +371,9 @@ tritonDsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
+    pD->pCurrentDS = s;
+    if (pD->pCurrentGS && pD->pCurrentGS->pSoAlias)
+        pD->soAliasDirty = TRUE;
     ID3D11DeviceContext1_DSSetShader(pD->pCtx1,
         (s && s->u.pDS) ? s->u.pDS : NULL, NULL, 0);
 }
@@ -506,6 +551,183 @@ tritonCalcPrivateGSWithSOSize(D3D10DDI_HDEVICE hDev, const VOID *pArgs)
     return sizeof(TRITON_SHADER);
 }
 
+/* Shared helper used by both regular GS-with-SO creation and lazy SO-alias
+ * resolution (where pBytecode belongs to the currently bound VS or DS).
+ * Translates DDI stream-output entries against pBytecode's output signature
+ * and creates the host ID3D11GeometryShader via DXVK. */
+static HRESULT tritonCreateNativeGsWithSo(
+    PTRITON_DEVICE pD,
+    const void *pBytecode,
+    SIZE_T cbBytecode,
+    const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *pDecls,
+    UINT numEntries,
+    const UINT *pStrides,
+    UINT numStrides,
+    UINT rasterizedStream,
+    ID3D11GeometryShader **ppGS)
+{
+    if (!pD || !pBytecode || cbBytecode == 0 || !ppGS)
+        return E_INVALIDARG;
+    *ppGS = NULL;
+
+    /* The SO declaration's SemanticName/Index must match the source shader's
+     * output signature. Since we synthesise that signature from the DDI entries
+     * and the shader's declarations, the parser normally returns matching
+     * names -- but a miss degrades the entry to a gap rather than failing, so
+     * report it: an all-gap declaration is rejected outright by the runtime,
+     * while a partial one succeeds and silently drops those attributes and
+     * shifts the buffer layout. */
+    TritonDxbcSig *dxsigs = (TritonDxbcSig *)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, 128 * sizeof(TritonDxbcSig));
+    if (!dxsigs)
+        return E_OUTOFMEMORY;
+
+    const UINT cDxSigs = tritonDxbcParseSig(pBytecode, cbBytecode,
+                                             FALSE, dxsigs, 128);
+    if (cDxSigs == 0 && numEntries > 0)
+        TR_LOG("CreateGSWithSO: no output signature parsed; every SO entry "
+               "will be a gap");
+
+    UINT soAllocCount = numEntries ? numEntries : 1u;
+    D3D11_SO_DECLARATION_ENTRY *soEntries = (D3D11_SO_DECLARATION_ENTRY *)(
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                  soAllocCount * sizeof(D3D11_SO_DECLARATION_ENTRY)));
+    if (!soEntries) {
+        TR_LOG("CreateGSWithSO: HeapAlloc for SO entries failed");
+        HeapFree(GetProcessHeap(), 0, dxsigs);
+        return E_OUTOFMEMORY;
+    }
+
+    for (UINT i = 0; i < numEntries; ++i) {
+        const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *src = &pDecls[i];
+
+        /* Convert 4-bit RegisterMask -> contiguous (start, count). */
+        BYTE m = src->RegisterMask & 0xF;
+        BYTE start = 0;
+        while (start < 4 && !(m & (1u << start))) ++start;
+        BYTE count = 0;
+        for (BYTE b = m; b; b >>= 1) count = (BYTE)(count + (b & 1));
+
+        /* DDI encodes an explicit stream-output padding gap with
+         * RegisterIndex == 0xFFFFFFFFu (skip `count` components in OutputSlot). */
+        const BOOL isExplicitGap = (src->RegisterIndex == 0xFFFFFFFFu);
+
+        /* An SM5 GS output signature (OSG5/OSG1) carries per-entry streams;
+         * OSGN entries (VS/DS/SM4 GS) all parse as stream 0. */
+        const TritonDxbcSig *sig = isExplicitGap
+            ? NULL
+            : tritonDxbcFindSig(dxsigs, cDxSigs, src->Stream, src->RegisterIndex,
+                                start);
+
+        /* The DDI RegisterMask is register-relative but the API's
+         * StartComponent counts within the named element, so rebase against
+         * the element's own first component (differs only for elements
+         * packed away from .x). */
+        BYTE elemBase = 0;
+        if (sig) {
+            while (elemBase < 4 && !(sig->Mask & (1u << elemBase)))
+                ++elemBase;
+            if (elemBase > start)
+                elemBase = start;
+        }
+
+        if (!sig && !isExplicitGap)
+            TR_LOG("CreateGSWithSO: SO entry %u (stream %u reg %u mask 0x%x) has "
+                   "no output-signature match; emitting a gap",
+                   i, src->Stream, src->RegisterIndex, src->RegisterMask);
+
+        D3D11_SO_DECLARATION_ENTRY *dst = &soEntries[i];
+        dst->Stream         = src->Stream;
+        dst->SemanticName   = sig ? sig->Name : NULL;   /* gap entry: NULL */
+        dst->SemanticIndex  = sig ? sig->SemanticIndex : 0;
+        dst->StartComponent = sig ? (BYTE)(start - elemBase) : 0;
+        dst->ComponentCount = count;
+        dst->OutputSlot     = (BYTE)src->OutputSlot;
+    }
+
+    HRESULT hr = ID3D11Device1_CreateGeometryShaderWithStreamOutput(
+        pD->pDev1,
+        pBytecode, cbBytecode,
+        numEntries ? soEntries : NULL, numEntries,
+        numStrides ? pStrides : NULL, numStrides,
+        rasterizedStream,
+        NULL,
+        ppGS);
+
+    HeapFree(GetProcessHeap(), 0, soEntries);
+    HeapFree(GetProcessHeap(), 0, dxsigs);
+    return hr;
+}
+
+void tritonResolveSoAliasGS(PTRITON_DEVICE pD)
+{
+    if (!pD) return;
+    pD->soAliasDirty = FALSE;
+
+    PTRITON_SHADER gs = pD->pCurrentGS;
+    if (!gs || !gs->pSoAlias)
+        return;
+
+    PTRITON_SO_ALIAS alias = gs->pSoAlias;
+    /* Per D3D11 pipeline rules, a pass-through SO shader captures outputs from
+     * the Domain Shader when tessellation is active, else the Vertex Shader. */
+    PTRITON_SHADER src = pD->pCurrentDS ? pD->pCurrentDS : pD->pCurrentVS;
+    if (!src || !src->pBytecode || src->cbBytecode == 0) {
+        ID3D11DeviceContext1_GSSetShader(pD->pCtx1, NULL, NULL, 0);
+        return;
+    }
+
+    /* Check 8-entry MRU cache keyed by source shader cookie (index 0 = MRU). */
+    for (UINT i = 0; i < alias->cacheCount; ++i) {
+        if (alias->cache[i].srcCookie == src->cookie && alias->cache[i].pGS) {
+            if (i > 0) {
+                TRITON_SO_ALIAS_CACHE_ENTRY hit = alias->cache[i];
+                memmove(&alias->cache[1], &alias->cache[0], i * sizeof(hit));
+                alias->cache[0] = hit;
+            }
+            ID3D11DeviceContext1_GSSetShader(pD->pCtx1, alias->cache[0].pGS, NULL, 0);
+            return;
+        }
+    }
+
+    ID3D11GeometryShader *newGS = NULL;
+    HRESULT hr = tritonCreateNativeGsWithSo(
+        pD,
+        src->pBytecode, src->cbBytecode,
+        alias->pDecls, alias->numEntries,
+        alias->strides, alias->numStrides,
+        alias->rasterizedStream,
+        &newGS);
+    if (FAILED(hr) || !newGS) {
+        TR_LOG("ResolveSoAliasGS: CreateGeometryShaderWithStreamOutput failed 0x%08lx "
+               "(src kind=%u cookie=%llu entries=%u strides=%u)",
+               hr, (UINT)src->kind, (unsigned long long)src->cookie,
+               alias->numEntries, alias->numStrides);
+        ID3D11DeviceContext1_GSSetShader(pD->pCtx1, NULL, NULL, 0);
+        return;
+    }
+
+    /* Insert into MRU slot 0, evicting LRU tail if full. */
+    if (alias->cacheCount >= TRITON_SO_ALIAS_CACHE_SIZE) {
+        TRITON_SO_ALIAS_CACHE_ENTRY *ev = &alias->cache[TRITON_SO_ALIAS_CACHE_SIZE - 1u];
+        if (ev->pGS) {
+            ID3D11GeometryShader_Release(ev->pGS);
+            ev->pGS = NULL;
+        }
+        ev->srcCookie = 0;
+        alias->cacheCount = TRITON_SO_ALIAS_CACHE_SIZE - 1u;
+    }
+    if (alias->cacheCount > 0) {
+        memmove(&alias->cache[1], &alias->cache[0],
+                alias->cacheCount * sizeof(TRITON_SO_ALIAS_CACHE_ENTRY));
+    }
+    alias->cache[0].pGS       = newGS;
+    alias->cache[0].srcCookie = src->cookie;
+    alias->cacheCount++;
+
+    ID3D11DeviceContext1_GSSetShader(pD->pCtx1, newGS, NULL, 0);
+}
+
 void APIENTRY
 tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
                         const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pArgs,
@@ -521,22 +743,68 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
     s->pBytecode      = NULL;
     s->cbBytecode     = 0;
     s->u.pDeviceChild = NULL;
+    s->pSoAlias       = NULL;
     s->cookie         = (UINT64)InterlockedIncrement64(&pD->nextShaderCookie);
-    /* D3D11 CreateGeometryShaderWithStreamOutput with a VS/DS (no GS) passes
-     * pShaderCode == NULL to the DDI to create an SO-alias passthrough GS.
-     * Synthesize a minimal vs_5_0 container carrying the stage output
-     * signature (from pSigsRaw or pOutputStreamDecl) so DXVK's
-     * createPassthroughGs builds a valid Vulkan XFB passthrough GS. */
+    if (!pArgs) {
+        tritonSetError(pD, E_INVALIDARG);
+        return;
+    }
     if (pArgs->NumEntries > D3D11_SO_STREAM_COUNT * D3D11_SO_OUTPUT_COMPONENT_COUNT) {
         TR_LOG("CreateGSWithSO: NumEntries %u exceeds SO decl cap", pArgs->NumEntries);
         tritonSetError(pD, E_INVALIDARG);
         return;
     }
-    if (pArgs->NumEntries && !pArgs->pOutputStreamDecl) {
+    if (pArgs->NumStrides > D3D11_SO_BUFFER_SLOT_COUNT) {
+        TR_LOG("CreateGSWithSO: NumStrides %u exceeds SO buffer slot cap", pArgs->NumStrides);
+        tritonSetError(pD, E_INVALIDARG);
+        return;
+    }
+    if ((pArgs->NumEntries > 0 && !pArgs->pOutputStreamDecl) ||
+        (pArgs->NumStrides > 0 && !pArgs->BufferStridesInBytes)) {
+        TR_LOG("CreateGSWithSO: NULL SO decl/stride pointer with non-zero count");
         tritonSetError(pD, E_INVALIDARG);
         return;
     }
 
+    /* When an app passes VS or DS bytecode to D3D11's
+     * CreateGeometryShaderWithStreamOutput (e.g. Unity GPU skinning / SO),
+     * the runtime hands the DDI pShaderCode == NULL with only the stream-output
+     * declarations. Record the SO state and lazily synthesize a pass-through
+     * GS via DXVK against the active DS/VS bytecode at draw time. */
+    if (!pArgs->pShaderCode) {
+        PTRITON_SO_ALIAS alias = (PTRITON_SO_ALIAS)HeapAlloc(
+            GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(TRITON_SO_ALIAS));
+        if (!alias) {
+            TR_LOG("CreateGSWithSO: HeapAlloc for SO-alias state failed");
+            tritonSetError(pD, E_OUTOFMEMORY);
+            return;
+        }
+        if (pArgs->NumEntries > 0) {
+            const SIZE_T cbDecls =
+                (SIZE_T)pArgs->NumEntries * sizeof(D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY);
+            alias->pDecls = (D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *)HeapAlloc(
+                GetProcessHeap(), 0, cbDecls);
+            if (!alias->pDecls) {
+                TR_LOG("CreateGSWithSO: HeapAlloc for SO-alias decls failed");
+                HeapFree(GetProcessHeap(), 0, alias);
+                tritonSetError(pD, E_OUTOFMEMORY);
+                return;
+            }
+            memcpy(alias->pDecls, pArgs->pOutputStreamDecl, cbDecls);
+        }
+        alias->numEntries       = pArgs->NumEntries;
+        alias->numStrides       = pArgs->NumStrides;
+        alias->rasterizedStream = pArgs->RasterizedStream;
+        for (UINT i = 0; i < pArgs->NumStrides; ++i)
+            alias->strides[i] = pArgs->BufferStridesInBytes[i];
+        s->pSoAlias = alias;
+        TR_LOG("CreateGSWithSO: deferred SO-alias shader cookie=%llu entries=%u strides=%u rastStream=0x%x",
+               (unsigned long long)s->cookie, alias->numEntries, alias->numStrides,
+               alias->rasterizedStream);
+        return;
+    }
+
+    const SIZE_T cbTokens = tritonShaderTokenBytes(pArgs->pShaderCode);
     TritonStageSigs sigs;
     tritonUnpackSigs(pSigsRaw, FALSE, &sigs);
 
@@ -547,63 +815,12 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
         return;
     }
 
-    static const UINT kSoAliasVsTokens[3] = {
-        0x00010050u, /* PROG_VS (1 << 16) | SM 5.0 */
-        3u,          /* total DWORDs */
-        0x0100003Eu  /* length=1 | SM4_OP_RET (62) */
-    };
-
-    const UINT *pTokens   = pArgs->pShaderCode ? pArgs->pShaderCode : kSoAliasVsTokens;
-    const SIZE_T cbTokens = pArgs->pShaderCode ? tritonShaderTokenBytes(pArgs->pShaderCode)
-                                               : sizeof(kSoAliasVsTokens);
-    const void *pInSigs   = pArgs->pShaderCode ? sigs.pIn  : NULL;
-    UINT        cInSigs   = pArgs->pShaderCode ? sigs.cIn  : 0u;
-    const void *pOutSigs  = sigs.pOut;
-    UINT        cOutSigs  = sigs.cOut;
-    UINT        sigStride = tritonSigStride(pD);
-    enum { SO_ALIAS_REGISTER_COUNT = D3D11_SO_OUTPUT_COMPONENT_COUNT / 4 };
-    D3D11_1DDIARG_SIGNATURE_ENTRY synthOut[SO_ALIAS_REGISTER_COUNT] = {0};
-
-    if (!pArgs->pShaderCode) {
-        TR_LOG_LIMITED("CreateGSWithSO: SO-alias (NULL pShaderCode) cIn=%u cOut=%u entries=%u",
-                       sigs.cIn, sigs.cOut, pArgs->NumEntries);
-        if (cOutSigs == 0 && sigs.cIn > 0) {
-            pOutSigs = sigs.pIn;
-            cOutSigs = sigs.cIn;
-        } else if (cOutSigs == 0 && pArgs->NumEntries > 0) {
-            /* A VS/DS has one output stream. Combine repeated SO captures
-             * of a register into a single signature entry. */
-            UINT sigIndex[SO_ALIAS_REGISTER_COUNT] = {0};
-            for (UINT i = 0; i < pArgs->NumEntries; ++i) {
-                const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *src =
-                    &pArgs->pOutputStreamDecl[i];
-                UINT reg = src->RegisterIndex;
-                BYTE mask = src->RegisterMask & 0xFu;
-                if (reg == 0xFFFFFFFFu || mask == 0)
-                    continue;
-                if (src->Stream != 0 || reg >= SO_ALIAS_REGISTER_COUNT) {
-                    tritonSetError(pD, E_INVALIDARG);
-                    return;
-                }
-                if (sigIndex[reg] == 0) {
-                    D3D11_1DDIARG_SIGNATURE_ENTRY *entry = &synthOut[cOutSigs];
-                    entry->Register = reg;
-                    entry->RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_FLOAT32;
-                    sigIndex[reg] = ++cOutSigs;
-                }
-                synthOut[sigIndex[reg] - 1u].Mask |= mask;
-            }
-            pOutSigs  = synthOut;
-            sigStride = sizeof(synthOut[0]);
-        }
-    }
-
     SIZE_T cbDxbc = 0;
-    void *pDxbc = tritonBuildDxbc(pTokens, cbTokens,
-                                   pInSigs,  cInSigs,
-                                   pOutSigs, cOutSigs,
+    void *pDxbc = tritonBuildDxbc(pArgs->pShaderCode, cbTokens,
+                                   sigs.pIn,  sigs.cIn,
+                                   sigs.pOut, sigs.cOut,
                                    NULL, 0,
-                                   sigStride,
+                                   tritonSigStride(pD),
                                    &cbDxbc);
     if (!pDxbc) {
         TR_LOG("CreateGSWithSO: tritonBuildDxbc failed");
@@ -613,92 +830,12 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
     s->pBytecode  = pDxbc;
     s->cbBytecode = cbDxbc;
 
-    /* The SO declaration's SemanticName/Index must match the GS's output
-     * signature. Since we synthesise that signature from the DDI entries
-     * and the shader's declarations, the parser normally returns matching
-     * names -- but a miss degrades the entry to a gap rather than failing, so
-     * report it: an all-gap declaration is rejected outright by the runtime,
-     * while a partial one succeeds and silently drops those attributes and
-     * shifts the buffer layout. */
-    TritonDxbcSig *dxsigs = (TritonDxbcSig *)HeapAlloc(
-        GetProcessHeap(), HEAP_ZERO_MEMORY, 128 * sizeof(TritonDxbcSig));
-    if (!dxsigs) {
-        HeapFree(GetProcessHeap(), 0, s->pBytecode);
-        s->pBytecode = NULL;
-        s->cbBytecode = 0;
-        tritonSetError(pD, E_OUTOFMEMORY);
-        return;
-    }
-    const UINT cDxSigs = tritonDxbcParseSig(s->pBytecode, s->cbBytecode,
-                                             FALSE, dxsigs, 128);
-    if (cDxSigs == 0)
-        TR_LOG("CreateGSWithSO: no output signature parsed; every SO entry "
-               "will be a gap");
-
-    UINT soAllocCount = pArgs->NumEntries ? pArgs->NumEntries : 1u;
-    D3D11_SO_DECLARATION_ENTRY *soEntries = (D3D11_SO_DECLARATION_ENTRY *)(
-        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                  soAllocCount * sizeof(D3D11_SO_DECLARATION_ENTRY)));
-    if (!soEntries) {
-        TR_LOG("CreateGSWithSO: HeapAlloc for SO entries failed");
-        HeapFree(GetProcessHeap(), 0, dxsigs);
-        HeapFree(GetProcessHeap(), 0, s->pBytecode);
-        s->pBytecode = NULL;
-        s->cbBytecode = 0;
-        tritonSetError(pD, E_OUTOFMEMORY);
-        return;
-    }
-
-    for (UINT i = 0; i < pArgs->NumEntries; ++i) {
-        const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *src =
-            &pArgs->pOutputStreamDecl[i];
-
-        /* Convert 4-bit RegisterMask -> contiguous (start, count). */
-        BYTE m = src->RegisterMask & 0xF;
-        BYTE start = 0;
-        while (start < 4 && !(m & (1u << start))) ++start;
-        BYTE count = 0;
-        for (BYTE b = m; b; b >>= 1) count = (BYTE)(count + (b & 1));
-
-        /* An SM5 GS output signature (OSG5/OSG1) carries per-entry streams;
-         * OSGN entries all parse as stream 0, matching SM4's single stream. */
-        const TritonDxbcSig *sig =
-            tritonDxbcFindSig(dxsigs, cDxSigs, src->Stream, src->RegisterIndex,
-                              start);
-
-        /* The DDI RegisterMask is register-relative but the API's
-         * StartComponent counts within the named element, so rebase against
-         * the element's own first component (differs only for elements
-         * packed away from .x). */
-        BYTE elemBase = 0;
-        if (sig) {
-            while (elemBase < 4 && !(sig->Mask & (1u << elemBase)))
-                ++elemBase;
-            if (elemBase > start)
-                elemBase = start;
-        }
-
-        if (!sig)
-            TR_LOG("CreateGSWithSO: SO entry %u (stream %u reg %u mask 0x%x) has "
-                   "no output-signature match; emitting a gap",
-                   i, src->Stream, src->RegisterIndex, src->RegisterMask);
-
-        D3D11_SO_DECLARATION_ENTRY *dst = &soEntries[i];
-        dst->Stream         = src->Stream;
-        dst->SemanticName   = sig ? sig->Name : NULL;   /* gap entry: NULL */
-        dst->SemanticIndex  = sig ? sig->SemanticIndex : 0;
-        dst->StartComponent = (BYTE)(start - (sig ? elemBase : 0));
-        dst->ComponentCount = count;
-        dst->OutputSlot     = (BYTE)src->OutputSlot;
-    }
-
-    HRESULT hr = ID3D11Device1_CreateGeometryShaderWithStreamOutput(
-        pD->pDev1,
+    HRESULT hr = tritonCreateNativeGsWithSo(
+        pD,
         s->pBytecode, s->cbBytecode,
-        soEntries, pArgs->NumEntries,
+        pArgs->pOutputStreamDecl, pArgs->NumEntries,
         pArgs->BufferStridesInBytes, pArgs->NumStrides,
         pArgs->RasterizedStream,
-        NULL,
         &s->u.pGS);
     if (FAILED(hr)) {
         TR_LOG("CreateGSWithSO: D3D11 create failed 0x%08lx", hr);
@@ -709,9 +846,6 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
         s->cbBytecode = 0;
         tritonSetError(pD, hr);
     }
-
-    HeapFree(GetProcessHeap(), 0, soEntries);
-    HeapFree(GetProcessHeap(), 0, dxsigs);
 }
 
 /* Map a DXGI vertex format to the DXBC input-signature component type its
