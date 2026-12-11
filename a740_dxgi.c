@@ -1210,22 +1210,26 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
                 memset(plane_infos, 0, sizeof(plane_infos));
                 for (UINT i = 0u; i < count; i++) {
                     plane_ptrs[i] = &plane_infos[i];
-                    /* Windows 11 d3d11.dll (pfnPresentMultiplaneOverlay1Cb) unconditionally
-                     * dereferences ppPresentPlanes[0]->pContextList[0] when ALL planes are
-                     * disabled (ContextCount==0, e.g. ESC exiting fullscreen MPO), crashing
-                     * dwm.exe with 0xc0000005 if pContextList is NULL! Always provide a valid
-                     * context handle on every plane entry while leaving pAllocationList NULL
-                     * for disabled planes. */
-                    ctx_list[i]                 = device->base.hKMContext;
-                    plane_infos[i].ContextCount = 1u;
-                    plane_infos[i].pContextList = &ctx_list[i];
                     if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
                         A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
                         if (r && r->base.hKMAllocation != 0u) {
-                            alloc_list[i] = r->base.hKMAllocation;
+                            ctx_list[i]                    = device->base.hKMContext;
+                            alloc_list[i]                  = r->base.hKMAllocation;
+                            plane_infos[i].ContextCount    = 1u;
+                            plane_infos[i].pContextList    = &ctx_list[i];
                             plane_infos[i].pAllocationList = &alloc_list[i];
                         }
                     }
+                }
+                /* Windows 11 d3d11.dll (pfnPresentMultiplaneOverlay1Cb) unconditionally
+                 * dereferences ppPresentPlanes[0]->pContextList[0] when ALL planes are
+                 * disabled (ContextCount==0, e.g. ESC exiting fullscreen MPO), crashing
+                 * dwm.exe with 0xc0000005 if pContextList is NULL. Only populate
+                 * plane_infos[0].pContextList while keeping ContextCount == 0u when
+                 * enabled_cnt == 0u. */
+                if (enabled_cnt == 0u && count > 0u) {
+                    ctx_list[0]                 = device->base.hKMContext;
+                    plane_infos[0].pContextList = &ctx_list[0];
                 }
                 DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY1 cb;
                 memset(&cb, 0, sizeof(cb));
