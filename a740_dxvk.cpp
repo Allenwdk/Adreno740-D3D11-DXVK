@@ -257,20 +257,22 @@ HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
 {
     if (!device)
         return E_INVALIDARG;
-    IDXGIVkInteropDevice1 *interop_device = nullptr;
-    HRESULT hr = device->QueryInterface(__uuidof(IDXGIVkInteropDevice1), (void **)&interop_device);
-    if (FAILED(hr) || !interop_device)
-        return FAILED(hr) ? hr : E_NOINTERFACE;
-
-    interop_device->FlushRenderingCommands();
-    /* Wait ONLY for DxvkSubmissionQueue's CPU-side vkQueueSubmit() to enter KMD
-     * (~0.05 ms, does NOT wait for GPU execution), guaranteeing KMD Bo->LastFence
-     * and HwAsLastFence are stamped before pfnPresentCb() without stalling CPU/GPU
-     * pipelining (keeps full run_ahead = chain_len - 1 at 120 FPS). */
-    interop_device->LockSubmissionQueue();
-    interop_device->ReleaseSubmissionQueue();
-    interop_device->Release();
-    return S_OK;
+    /* Direct call into DXVK's immediate context — identical to
+     * D3D11VkInterop::FlushRenderingCommands(), avoiding per-Present COM
+     * QueryInterface/Release AND redundant LockSubmissionQueue()/ReleaseSubmissionQueue()
+     * while guaranteeing vkQueueSubmit() has entered KMD and stamped Bo->LastFence. */
+    try {
+        auto *d3d11Dev = static_cast<dxvk::D3D11Device *>(device);
+        auto *immCtx = d3d11Dev->GetContext();
+        if (!immCtx)
+            return E_FAIL;
+        auto lock = immCtx->LockContext();
+        immCtx->ExecuteFlush(dxvk::GpuFlushType::ExplicitFlush, nullptr, true);
+        return S_OK;
+    } catch (const dxvk::DxvkError &e) {
+        dxvk::Logger::err(e.message());
+        return E_FAIL;
+    }
 }
 
 void DXVK_TrimMemory(ID3D11Device1 *device)
