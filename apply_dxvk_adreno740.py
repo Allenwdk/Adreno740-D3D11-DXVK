@@ -12,10 +12,9 @@ Surgical patches applied to anonymix007/dxvk (branch: umd) for Adreno 740 WDDM D
      - Keep imageInfo.shared = true and imageInfo.layout = VK_IMAGE_LAYOUT_GENERAL while
        setting sharing.mode = None (skipping duplicate ExportImageInfo / DxvkKeyedMutex)
      - Skip redundant CheckImageSupport throw for already-created external VkImages
-  3. Default dxvk.tilerMode (preferRenderPassOps / GpRenderPassSecondaryCmd) to false on
-     Mesa Turnip while preserving preferCachedMemory = true and DXVK_CONFIG override,
-     avoiding secondary-command-buffer renderArea trimming & hoisted clear glitches on
-     Direct2D/WinUI partial-rect virtual surface atlases.
+  3. Preserve upstream DXVK dxvk.tilerMode = true (preferRenderPassOps / GpRenderPassSecondaryCmd)
+     on Mesa Turnip (verified glitch-free on Mesa 27.0 Turnip across WinUI 3 / Direct2D / Settings /
+     Start Menu / Quick Settings / Edge with substantial frame-rate gains on Adreno 740).
   4. Fix upstream dxbc-spirv eMinF10 handling in SignatureEntry::getScalarType() and
      ir_utils/ir_disasm: normalize eMinF10 (min2_8f, used by Windows Direct2D d2d1.dll
      ISG1/OSG1 signatures) to eF32 alongside eMinF16 so LowerMin16Pass never emits
@@ -137,27 +136,9 @@ def main() -> None:
         "d3d11_texture.cpp: keep shared external images in GENERAL and skip redundant support throw",
     )
 
-    # 3. Disable GpRenderPassSecondaryCmd (preferRenderPassOps) by default on Turnip while
-    #    preserving preferCachedMemory for UMA and allowing DXVK_CONFIG="dxvk.tilerMode = True".
-    replace_once(
-        root / "src/dxvk/dxvk_device.cpp",
-        "    bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP)\n"
-        "                  || m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)\n",
-        "    bool isTurnip = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP);\n"
-        "    bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)\n",
-        "dxvk_device.cpp: default tilerMode off on Turnip for D2D/WinUI render-pass stability",
-    )
-
-    replace_once(
-        root / "src/dxvk/dxvk_device.cpp",
-        "    applyTristate(tilerMode, m_options.tilerMode);\n"
-        "    hints.preferRenderPassOps = tilerMode;\n"
-        "    hints.preferCachedMemory = tilerMode;\n",
-        "    applyTristate(tilerMode, m_options.tilerMode);\n"
-        "    hints.preferRenderPassOps = tilerMode;\n"
-        "    hints.preferCachedMemory = tilerMode || isTurnip;\n",
-        "dxvk_device.cpp: keep preferCachedMemory enabled on Turnip UMA",
-    )
+    # 3. Upstream DXVK enables tilerMode (preferRenderPassOps + preferCachedMemory) on
+    #    VK_DRIVER_ID_MESA_TURNIP by default while preserving DXVK_CONFIG="dxvk.tilerMode = False".
+    #    Verified clean on Mesa 27.0 Turnip across WinUI 3 / Direct2D / DWM / Edge; no override needed.
 
     # 4. Normalize eMinF10 alongside eMinF16 in dxbc-spirv signature & IR utilities so
     #    Direct2D min2_8f stage I/O never lowers to illegal 16-bit Input/Output variables
