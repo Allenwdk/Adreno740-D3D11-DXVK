@@ -142,6 +142,20 @@ OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pArgs) {
     if (!pArgs || !pArgs->pAdapterCallbacks || !pArgs->pAdapterFuncs_2)
         return E_INVALIDARG;
 
+    /* Pin this UMD DLL for process lifetime (matching vulkan_freedreno.dll):
+     * adreno740_d3d11umd statically links DXVK + libstdc++ + libwinpthread and
+     * allocates process-scoped TLS/CS state. Letting d3d11.dll unload and reload
+     * the module across display mode changes or DEVICE_REMOVED cycles tears down
+     * static C++/winpthreads state while WinUI/DWM threads are still alive
+     * (causing 0xc0000374 / 0xc0000005 in ntdll/ucrtbase) and adds reload latency. */
+    static volatile LONG s_self_pinned = 0;
+    if (InterlockedCompareExchange(&s_self_pinned, 1, 0) == 0) {
+        HMODULE self_mod = NULL;
+        (void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                 (LPCSTR)OpenAdapter10_2, &self_mod);
+    }
+
     /* Initialize DXVK shader cache environment eagerly before any device creation. */
     a740_ensure_shader_cache_env();
 
