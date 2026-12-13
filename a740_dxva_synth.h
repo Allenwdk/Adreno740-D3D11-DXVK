@@ -1195,19 +1195,19 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
     a740_bw_init(&bw, hdr_rbsp, sizeof(hdr_rbsp));
 
     uint32_t v = 0u, first_slice = 0u, dep_slice = 0u, slice_type = 0u;
-    if (!a740_br_bit(&br, &first_slice)) goto fallback;
+    if (!a740_br_bit(&br, &first_slice)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     a740_bw_bit(&bw, first_slice);
 
     if (nal_type >= 16u && nal_type <= 23u) {
-        if (!a740_br_bit(&br, &v)) goto fallback;
+        if (!a740_br_bit(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bit(&bw, v);
     }
-    if (!a740_br_ue(&br, &v)) goto fallback;
+    if (!a740_br_ue(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     a740_bw_ue(&bw, v); /* slice_pic_parameter_set_id */
 
     if (!first_slice) {
         if (dep_slices_en) {
-            if (!a740_br_bit(&br, &dep_slice)) goto fallback;
+            if (!a740_br_bit(&br, &dep_slice)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bit(&bw, dep_slice);
         }
         uint32_t ctb_log2   = min_cb_log2 + pp->log2_diff_max_min_luma_coding_block_size;
@@ -1217,7 +1217,7 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
         uint32_t pic_h_ctbs = (pic_h + ctb_size - 1u) >> ctb_log2;
         uint32_t addr_bits  = a740_dxva_ceil_log2_u32(pic_w_ctbs * pic_h_ctbs);
         if (addr_bits > 0u) {
-            if (!a740_br_bits(&br, addr_bits, &v)) goto fallback;
+            if (!a740_br_bits(&br, addr_bits, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bits(&bw, v, addr_bits);
         }
     }
@@ -1227,56 +1227,56 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
     }
 
     if (extra_sh_bits > 0u) {
-        if (!a740_br_bits(&br, extra_sh_bits, &v)) goto fallback;
+        if (!a740_br_bits(&br, extra_sh_bits, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bits(&bw, v, extra_sh_bits);
     }
-    if (!a740_br_ue(&br, &slice_type) || slice_type > 2u) goto fallback;
+    if (!a740_br_ue(&br, &slice_type) || slice_type > 2u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     a740_bw_ue(&bw, slice_type);
 
     if (out_flag_pres) {
-        if (!a740_br_bit(&br, &v)) goto fallback;
+        if (!a740_br_bit(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bit(&bw, v);
     }
     if (sep_color_plane) {
-        if (!a740_br_bits(&br, 2u, &v)) goto fallback;
+        if (!a740_br_bits(&br, 2u, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bits(&bw, v, 2u);
     }
 
     /* slice_pic_order_cnt_lsb */
-    if (!a740_br_bits(&br, poc_lsb_bits, &v)) goto fallback;
+    if (!a740_br_bits(&br, poc_lsb_bits, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     a740_bw_bits(&bw, v, poc_lsb_bits);
 
     /* Consume original short_term_ref_pic_set_sps_flag + SPS idx or inline RPS */
     uint32_t st_rps_sps_flag = 0u;
-    if (!a740_br_bit(&br, &st_rps_sps_flag)) goto fallback;
+    if (!a740_br_bit(&br, &st_rps_sps_flag)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     if (st_rps_sps_flag) {
         uint32_t idx_bits = a740_dxva_ceil_log2_u32(orig_n_st_rps);
-        if (idx_bits > 0u && !a740_br_bits(&br, idx_bits, &v)) goto fallback;
+        if (idx_bits > 0u && !a740_br_bits(&br, idx_bits, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     } else {
         uint32_t inter_pred = 0u;
         if (orig_n_st_rps > 0u) {
-            if (!a740_br_bit(&br, &inter_pred)) goto fallback;
+            if (!a740_br_bit(&br, &inter_pred)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         }
         if (inter_pred) {
             uint32_t delta_idx_m1 = 0u, delta_sign = 0u, abs_delta_m1 = 0u;
             if (!a740_br_ue(&br, &delta_idx_m1) ||
                 !a740_br_bit(&br, &delta_sign) ||
-                !a740_br_ue(&br, &abs_delta_m1)) goto fallback;
+                !a740_br_ue(&br, &abs_delta_m1)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             uint32_t ndp = pp->ucNumDeltaPocsOfRefRpsIdx;
             for (uint32_t j = 0u; j <= ndp; j++) {
                 uint32_t used_f = 0u, use_d = 0u;
-                if (!a740_br_bit(&br, &used_f)) goto fallback;
-                if (!used_f && !a740_br_bit(&br, &use_d)) goto fallback;
+                if (!a740_br_bit(&br, &used_f)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
+                if (!used_f && !a740_br_bit(&br, &use_d)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             }
         } else {
             uint32_t n_neg = 0u, n_pos = 0u;
             if (!a740_br_ue(&br, &n_neg) || !a740_br_ue(&br, &n_pos) ||
-                n_neg > 16u || n_pos > 16u) goto fallback;
+                n_neg > 16u || n_pos > 16u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             for (uint32_t i = 0u; i < n_neg; i++) {
-                if (!a740_br_ue(&br, &v) || !a740_br_bit(&br, &v)) goto fallback;
+                if (!a740_br_ue(&br, &v) || !a740_br_bit(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             }
             for (uint32_t i = 0u; i < n_pos; i++) {
-                if (!a740_br_ue(&br, &v) || !a740_br_bit(&br, &v)) goto fallback;
+                if (!a740_br_ue(&br, &v) || !a740_br_bit(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             }
         }
     }
@@ -1301,16 +1301,16 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
     if (ltrp_present) {
         uint32_t num_lt_sps = 0u, num_lt_pics = 0u;
         if (orig_n_lt > 0u) {
-            if (!a740_br_ue(&br, &num_lt_sps) || num_lt_sps > 16u) goto fallback;
+            if (!a740_br_ue(&br, &num_lt_sps) || num_lt_sps > 16u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         }
-        if (!a740_br_ue(&br, &num_lt_pics) || num_lt_pics > 16u) goto fallback;
+        if (!a740_br_ue(&br, &num_lt_pics) || num_lt_pics > 16u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         /* Synthesized SPS has num_long_term_ref_pics_sps = 0 -> omit num_long_term_sps */
         a740_bw_ue(&bw, num_lt_sps + num_lt_pics);
         uint32_t lt_idx_bits = a740_dxva_ceil_log2_u32(orig_n_lt);
         for (uint32_t i = 0u; i < num_lt_sps + num_lt_pics; i++) {
             uint32_t lsb = 0u, used_lt = 0u;
             if (i < num_lt_sps) {
-                if (lt_idx_bits > 0u && !a740_br_bits(&br, lt_idx_bits, &v)) goto fallback;
+                if (lt_idx_bits > 0u && !a740_br_bits(&br, lt_idx_bits, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 if (i < rps->num_lt) {
                     lsb     = rps->lt_poc_lsb[i];
                     used_lt = rps->lt_used[i];
@@ -1318,16 +1318,16 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
                 a740_bw_bits(&bw, lsb, poc_lsb_bits);
                 a740_bw_bit(&bw, used_lt);
             } else {
-                if (!a740_br_bits(&br, poc_lsb_bits, &lsb) || !a740_br_bit(&br, &used_lt)) goto fallback;
+                if (!a740_br_bits(&br, poc_lsb_bits, &lsb) || !a740_br_bit(&br, &used_lt)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_bits(&bw, lsb, poc_lsb_bits);
                 a740_bw_bit(&bw, used_lt);
             }
             if (used_lt) num_lt_curr++;
             uint32_t msb_pres = 0u;
-            if (!a740_br_bit(&br, &msb_pres)) goto fallback;
+            if (!a740_br_bit(&br, &msb_pres)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bit(&bw, msb_pres);
             if (msb_pres) {
-                if (!a740_br_ue(&br, &v)) goto fallback;
+                if (!a740_br_ue(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_ue(&bw, v);
             }
         }
@@ -1335,15 +1335,15 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
 
     uint32_t slice_tmvp_en = 0u;
     if (sps_tmvp_en) {
-        if (!a740_br_bit(&br, &slice_tmvp_en)) goto fallback;
+        if (!a740_br_bit(&br, &slice_tmvp_en)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bit(&bw, slice_tmvp_en);
     }
     uint32_t slice_sao_luma = 0u, slice_sao_chroma = 0u;
     if (sao_en) {
-        if (!a740_br_bit(&br, &slice_sao_luma)) goto fallback;
+        if (!a740_br_bit(&br, &slice_sao_luma)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bit(&bw, slice_sao_luma);
         if (chroma_fmt_idc != 0u) {
-            if (!a740_br_bit(&br, &slice_sao_chroma)) goto fallback;
+            if (!a740_br_bit(&br, &slice_sao_chroma)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bit(&bw, slice_sao_chroma);
         }
     }
@@ -1352,14 +1352,14 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
         uint32_t num_l0 = (uint32_t)pp->num_ref_idx_l0_default_active_minus1 + 1u;
         uint32_t num_l1 = (uint32_t)pp->num_ref_idx_l1_default_active_minus1 + 1u;
         uint32_t ovr = 0u;
-        if (!a740_br_bit(&br, &ovr)) goto fallback;
+        if (!a740_br_bit(&br, &ovr)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bit(&bw, ovr);
         if (ovr) {
-            if (!a740_br_ue(&br, &v)) goto fallback;
+            if (!a740_br_ue(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_ue(&bw, v);
             num_l0 = v + 1u;
             if (slice_type == 0u) {
-                if (!a740_br_ue(&br, &v)) goto fallback;
+                if (!a740_br_ue(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_ue(&bw, v);
                 num_l1 = v + 1u;
             }
@@ -1368,125 +1368,125 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
         if (lists_mod_pres && num_pic_total_curr > 1u) {
             uint32_t list_bits = a740_dxva_ceil_log2_u32(num_pic_total_curr);
             uint32_t mod_l0 = 0u;
-            if (!a740_br_bit(&br, &mod_l0)) goto fallback;
+            if (!a740_br_bit(&br, &mod_l0)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bit(&bw, mod_l0);
             if (mod_l0) {
                 for (uint32_t i = 0u; i < num_l0; i++) {
-                    if (!a740_br_bits(&br, list_bits, &v)) goto fallback;
+                    if (!a740_br_bits(&br, list_bits, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                     a740_bw_bits(&bw, v, list_bits);
                 }
             }
             if (slice_type == 0u) {
                 uint32_t mod_l1 = 0u;
-                if (!a740_br_bit(&br, &mod_l1)) goto fallback;
+                if (!a740_br_bit(&br, &mod_l1)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_bit(&bw, mod_l1);
                 if (mod_l1) {
                     for (uint32_t i = 0u; i < num_l1; i++) {
-                        if (!a740_br_bits(&br, list_bits, &v)) goto fallback;
+                        if (!a740_br_bits(&br, list_bits, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                         a740_bw_bits(&bw, v, list_bits);
                     }
                 }
             }
         }
         if (slice_type == 0u) {
-            if (!a740_br_bit(&br, &v)) goto fallback;
+            if (!a740_br_bit(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bit(&bw, v); /* mvd_l1_zero_flag */
         }
         if (cabac_init_pres) {
-            if (!a740_br_bit(&br, &v)) goto fallback;
+            if (!a740_br_bit(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bit(&bw, v); /* cabac_init_flag */
         }
         if (slice_tmvp_en) {
             uint32_t col_from_l0 = 1u;
             if (slice_type == 0u) {
-                if (!a740_br_bit(&br, &col_from_l0)) goto fallback;
+                if (!a740_br_bit(&br, &col_from_l0)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_bit(&bw, col_from_l0);
             }
             if ((col_from_l0 && num_l0 > 1u) || (!col_from_l0 && num_l1 > 1u)) {
-                if (!a740_br_ue(&br, &v)) goto fallback;
+                if (!a740_br_ue(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_ue(&bw, v); /* collocated_ref_idx */
             }
         }
         if ((weighted_pred && slice_type == 1u) || (weighted_bipred && slice_type == 0u)) {
             int32_t sv = 0;
-            if (!a740_br_ue(&br, &v)) goto fallback;
+            if (!a740_br_ue(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_ue(&bw, v); /* luma_log2_weight_denom */
             if (chroma_fmt_idc != 0u) {
-                if (!a740_br_se(&br, &sv)) goto fallback;
+                if (!a740_br_se(&br, &sv)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_se(&bw, sv); /* delta_chroma_log2_weight_denom */
             }
-            if (!a740_dxva_copy_pwt_list(&br, &bw, num_l0, chroma_fmt_idc)) goto fallback;
+            if (!a740_dxva_copy_pwt_list(&br, &bw, num_l0, chroma_fmt_idc)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             if (slice_type == 0u) {
-                if (!a740_dxva_copy_pwt_list(&br, &bw, num_l1, chroma_fmt_idc)) goto fallback;
+                if (!a740_dxva_copy_pwt_list(&br, &bw, num_l1, chroma_fmt_idc)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             }
         }
-        if (!a740_br_ue(&br, &v)) goto fallback;
+        if (!a740_br_ue(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_ue(&bw, v); /* five_minus_max_num_merge_cand */
     }
 
     int32_t sv = 0;
-    if (!a740_br_se(&br, &sv)) goto fallback;
+    if (!a740_br_se(&br, &sv)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     a740_bw_se(&bw, sv); /* slice_qp_delta */
     if (slice_ch_qp_pres) {
-        if (!a740_br_se(&br, &sv)) goto fallback;
+        if (!a740_br_se(&br, &sv)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_se(&bw, sv); /* slice_cb_qp_offset */
-        if (!a740_br_se(&br, &sv)) goto fallback;
+        if (!a740_br_se(&br, &sv)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_se(&bw, sv); /* slice_cr_qp_offset */
     }
 
     uint32_t slice_db_dis = db_disabled;
     if (db_override_en) {
         uint32_t db_ovr = 0u;
-        if (!a740_br_bit(&br, &db_ovr)) goto fallback;
+        if (!a740_br_bit(&br, &db_ovr)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bit(&bw, db_ovr);
         if (db_ovr) {
-            if (!a740_br_bit(&br, &slice_db_dis)) goto fallback;
+            if (!a740_br_bit(&br, &slice_db_dis)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bit(&bw, slice_db_dis);
             if (!slice_db_dis) {
-                if (!a740_br_se(&br, &sv)) goto fallback;
+                if (!a740_br_se(&br, &sv)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_se(&bw, sv); /* slice_beta_offset_div2 */
-                if (!a740_br_se(&br, &sv)) goto fallback;
+                if (!a740_br_se(&br, &sv)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_se(&bw, sv); /* slice_tc_offset_div2 */
             }
         }
     }
     if (lf_across_slices && (slice_sao_luma || slice_sao_chroma || !slice_db_dis)) {
-        if (!a740_br_bit(&br, &v)) goto fallback;
+        if (!a740_br_bit(&br, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_bit(&bw, v);
     }
 
     if (tiles_en || wpp_en) {
         uint32_t num_ep = 0u;
-        if (!a740_br_ue(&br, &num_ep) || num_ep > 1024u) goto fallback;
+        if (!a740_br_ue(&br, &num_ep) || num_ep > 1024u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_ue(&bw, num_ep);
         if (num_ep > 0u) {
             uint32_t olen_m1 = 0u;
-            if (!a740_br_ue(&br, &olen_m1) || olen_m1 > 31u) goto fallback;
+            if (!a740_br_ue(&br, &olen_m1) || olen_m1 > 31u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_ue(&bw, olen_m1);
             for (uint32_t i = 0u; i < num_ep; i++) {
-                if (!a740_br_bits(&br, olen_m1 + 1u, &v)) goto fallback;
+                if (!a740_br_bits(&br, olen_m1 + 1u, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
                 a740_bw_bits(&bw, v, olen_m1 + 1u);
             }
         }
     }
     if (sh_ext_pres) {
         uint32_t ext_len = 0u;
-        if (!a740_br_ue(&br, &ext_len) || ext_len > 256u) goto fallback;
+        if (!a740_br_ue(&br, &ext_len) || ext_len > 256u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
         a740_bw_ue(&bw, ext_len);
         for (uint32_t i = 0u; i < ext_len; i++) {
-            if (!a740_br_bits(&br, 8u, &v)) goto fallback;
+            if (!a740_br_bits(&br, 8u, &v)) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
             a740_bw_bits(&bw, v, 8u);
         }
     }
 
     /* HEVC §7.3.6.1 byte_alignment(): 1 bit followed by 0 bits to byte boundary */
-    if (!a740_br_bit(&br, &v) || v != 1u) goto fallback;
+    if (!a740_br_bit(&br, &v) || v != 1u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     while (br.bit_pos != 0u) {
-        if (!a740_br_bit(&br, &v) || v != 0u) goto fallback;
+        if (!a740_br_bit(&br, &v) || v != 0u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
     }
     a740_bw_rbsp_trailing(&bw);
     size_t hdr_len = a740_bw_bytes(&bw);
-    if (hdr_len == 0u) goto fallback;
+    if (hdr_len == 0u) return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
 
     /* Emit 00 00 00 01 + 2-byte NAL header + emulation-prevented rewritten header */
     if (*pos + 6u > out_cap)
@@ -1540,8 +1540,6 @@ static inline bool a740_dxva_hevc_rewrite_slice_annexb(
     }
     return true;
 
-fallback:
-    return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
 }
 
 static inline size_t a740_dxva_synth_hevc(
