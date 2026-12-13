@@ -792,7 +792,8 @@ static HRESULT a740_video_zc_alloc_and_attach(
     if (cnt > IRIS_ZC_MAX_BUFS) cnt = IRIS_ZC_MAX_BUFS;
     uint32_t alignedSize = (reqSize + 4095u) & ~4095u;
 
-    /* Preserve any previous DRC ring's VkBuffer/VkDeviceMemory until QcomIris detaches them */
+    /* Preserve any previous DRC ring's dxvkBuf/VkBuffer/VkDeviceMemory intact until
+     * IOCTL_IRIS_ATTACH_GPU_BUFS succeeds so rollback never leaves NULL dxvkBuf slots. */
     A740VideoZcSlot oldSlots[IRIS_ZC_MAX_BUFS];
     uint32_t oldCount = dec->zcBufCount;
     memset(oldSlots, 0, sizeof(oldSlots));
@@ -802,10 +803,6 @@ static HRESULT a740_video_zc_alloc_and_attach(
             if (dec->zcBufs[i].heldByGpu && dec->zcBufs[i].dxvkBuf) {
                 DXVK_WaitVideoBuffer(dev->base.pCtx1, dec->zcBufs[i].dxvkBuf, dec->zcBufs[i].copySeq);
                 dec->zcBufs[i].heldByGpu = false;
-            }
-            if (dec->zcBufs[i].dxvkBuf) {
-                DXVK_ReleaseVideoBuffer(dec->zcBufs[i].dxvkBuf);
-                dec->zcBufs[i].dxvkBuf = NULL;
             }
             oldSlots[i] = dec->zcBufs[i];
             memset(&dec->zcBufs[i], 0, sizeof(dec->zcBufs[i]));
@@ -951,6 +948,12 @@ static HRESULT a740_video_zc_alloc_and_attach(
 
     /* Old slots are now unmapped from Iris SMMU & unpinned in Adreno740-KMD -> safe to free */
     if (oldCount > 0u) {
+        for (uint32_t i = 0; i < oldCount; i++) {
+            if (oldSlots[i].dxvkBuf) {
+                DXVK_ReleaseVideoBuffer(oldSlots[i].dxvkBuf);
+                oldSlots[i].dxvkBuf = NULL;
+            }
+        }
         a740_video_zc_destroy_vk_slots(dev, oldSlots, oldCount);
     }
 
@@ -1119,6 +1122,11 @@ static HRESULT a740_video_execute_frame_zc(
         dec->zcHwQueued = resp.hw_queued_count;
     }
 
+    if (resp.status < 0) {
+        A740_WARN("d3d11video: IOCTL_IRIS_DECODE_ZC error status=%d", resp.status);
+        return E_FAIL;
+    }
+
     uint64_t lastOutTag = resp.timestamp_us;
     if (resp.status == IRIS_DECODE_STATUS_OK) {
         HRESULT hr = a740_video_zc_submit_gpu_copy(dev, dec, &resp);
@@ -1142,8 +1150,14 @@ static HRESULT a740_video_execute_frame_zc(
             break;
         dec->zcHwQueued = resp.hw_queued_count;
         if (resp.status == IRIS_DECODE_STATUS_NEED_BUFS) {
-            (void)a740_video_zc_alloc_and_attach(dev, dec, resp.min_buf_count, resp.req_buf_size);
+            HRESULT hr = a740_video_zc_alloc_and_attach(dev, dec, resp.min_buf_count, resp.req_buf_size);
+            if (FAILED(hr))
+                return hr;
             break;
+        }
+        if (resp.status < 0) {
+            A740_WARN("d3d11video: IOCTL_IRIS_DECODE_ZC pull error status=%d", resp.status);
+            return E_FAIL;
         }
         if (resp.status != IRIS_DECODE_STATUS_OK)
             break;
@@ -1226,6 +1240,10 @@ static HRESULT a740_video_submit_iris_frame(
         return E_FAIL;
 
     const WIN_IRIS_DECODE_RESP *resp = reinterpret_cast<const WIN_IRIS_DECODE_RESP *>(dec->ioBuf);
+    if (resp->status < 0) {
+        A740_WARN("d3d11video: IOCTL_IRIS_DECODE_FRAME error status=%d", resp->status);
+        return E_FAIL;
+    }
     uint64_t lastOutTag = resp->timestamp_us;
     if (resp->status == IRIS_DECODE_STATUS_OK && resp->out_bytes > 0u) {
         HRESULT hr = a740_video_upload_resp(dev, dec, resp, dec->ioBuf + sizeof(WIN_IRIS_DECODE_RESP));

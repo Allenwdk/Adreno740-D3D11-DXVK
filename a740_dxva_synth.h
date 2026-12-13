@@ -512,6 +512,17 @@ static inline bool a740_br_bit(A740BitReader *br, uint32_t *out) {
     return true;
 }
 
+static inline bool a740_br_bits(A740BitReader *br, unsigned n, uint32_t *out) {
+    uint32_t v = 0u, bit = 0u;
+    for (unsigned i = 0u; i < n; i++) {
+        if (!a740_br_bit(br, &bit))
+            return false;
+        v = (v << 1) | bit;
+    }
+    *out = v;
+    return true;
+}
+
 static inline bool a740_br_ue(A740BitReader *br, uint32_t *out) {
     unsigned lz = 0u;
     uint32_t bit = 0u;
@@ -532,6 +543,25 @@ static inline bool a740_br_ue(A740BitReader *br, uint32_t *out) {
     }
     *out = val - 1u;
     return true;
+}
+
+static inline bool a740_br_se(A740BitReader *br, int32_t *out) {
+    uint32_t u = 0u;
+    if (!a740_br_ue(br, &u))
+        return false;
+    *out = (u & 1u) ? (int32_t)((u + 1u) >> 1) : -(int32_t)(u >> 1);
+    return true;
+}
+
+static inline uint32_t a740_dxva_ceil_log2_u32(uint32_t v) {
+    if (v <= 1u)
+        return 0u;
+    uint32_t n = 0u, m = v - 1u;
+    while (m > 0u) {
+        n++;
+        m >>= 1;
+    }
+    return n;
 }
 
 /* Emit Annex-B 4-byte start code + NAL header + emulation-prevented RBSP */
@@ -964,6 +994,556 @@ static inline void a740_dxva_write_hevc_scaling_list_data(
     }
 }
 
+typedef struct A740HevcRpsEntry {
+    uint32_t delta;
+    uint8_t  used;
+} A740HevcRpsEntry;
+
+typedef struct A740HevcCurRps {
+    A740HevcRpsEntry neg[16];
+    uint32_t         num_neg;
+    A740HevcRpsEntry pos[16];
+    uint32_t         num_pos;
+    uint32_t         lt_poc_lsb[16];
+    uint8_t          lt_used[16];
+    uint32_t         num_lt;
+    uint32_t         num_st_curr;
+} A740HevcCurRps;
+
+static inline void a740_dxva_hevc_sort_dedup_rps(A740HevcRpsEntry *arr, uint32_t *cnt) {
+    uint32_t n = *cnt;
+    for (uint32_t i = 1u; i < n; i++) {
+        A740HevcRpsEntry key = arr[i];
+        uint32_t j = i;
+        while (j > 0u && arr[j - 1u].delta > key.delta) {
+            arr[j] = arr[j - 1u];
+            j--;
+        }
+        arr[j] = key;
+    }
+    uint32_t out_n = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (arr[i].delta == 0u)
+            continue;
+        if (out_n > 0u && arr[out_n - 1u].delta == arr[i].delta) {
+            arr[out_n - 1u].used |= arr[i].used;
+        } else {
+            arr[out_n++] = arr[i];
+        }
+    }
+    *cnt = out_n;
+}
+
+static inline void a740_dxva_hevc_build_cur_rps(
+    const A740DxvaPicParamsHEVC *pp,
+    uint32_t                     poc_lsb_bits,
+    A740HevcCurRps              *rps)
+{
+    memset(rps, 0, sizeof(*rps));
+    uint8_t used_before[15];
+    uint8_t used_after[15];
+    uint8_t used_lt[15];
+    memset(used_before, 0, sizeof(used_before));
+    memset(used_after, 0, sizeof(used_after));
+    memset(used_lt, 0, sizeof(used_lt));
+
+    for (uint32_t i = 0u; i < 8u; i++) {
+        uint8_t idx = pp->RefPicSetStCurrBefore[i];
+        if (idx < 15u) used_before[idx] = 1u;
+        idx = pp->RefPicSetStCurrAfter[i];
+        if (idx < 15u) used_after[idx] = 1u;
+        idx = pp->RefPicSetLtCurr[i];
+        if (idx < 15u) used_lt[idx] = 1u;
+    }
+
+    uint32_t poc_mask = (poc_lsb_bits >= 32u) ? 0xFFFFFFFFu : ((1u << poc_lsb_bits) - 1u);
+    for (uint32_t k = 0u; k < 15u; k++) {
+        uint8_t entry = pp->RefPicList[k].bPicEntry;
+        if ((entry & 0x7Fu) == 0x7Fu)
+            continue;
+        if (((entry >> 7) & 1u) == 0u) {
+            int64_t diff = (int64_t)pp->PicOrderCntValList[k] - (int64_t)pp->CurrPicOrderCntVal;
+            if (diff < 0 && rps->num_neg < 15u) {
+                rps->neg[rps->num_neg].delta = (uint32_t)(-diff);
+                rps->neg[rps->num_neg].used  = used_before[k];
+                rps->num_neg++;
+            } else if (diff > 0 && rps->num_pos < 15u) {
+                rps->pos[rps->num_pos].delta = (uint32_t)diff;
+                rps->pos[rps->num_pos].used  = used_after[k];
+                rps->num_pos++;
+            }
+        } else if (rps->num_lt < 15u) {
+            rps->lt_poc_lsb[rps->num_lt] = ((uint32_t)pp->PicOrderCntValList[k]) & poc_mask;
+            rps->lt_used[rps->num_lt]    = used_lt[k];
+            rps->num_lt++;
+        }
+    }
+
+    a740_dxva_hevc_sort_dedup_rps(rps->neg, &rps->num_neg);
+    a740_dxva_hevc_sort_dedup_rps(rps->pos, &rps->num_pos);
+
+    uint32_t st_curr = 0u;
+    for (uint32_t i = 0u; i < rps->num_neg; i++)
+        if (rps->neg[i].used) st_curr++;
+    for (uint32_t i = 0u; i < rps->num_pos; i++)
+        if (rps->pos[i].used) st_curr++;
+    rps->num_st_curr = st_curr;
+}
+
+static inline bool a740_dxva_copy_pwt_list(
+    A740BitReader *br, A740BitWriter *bw,
+    uint32_t num_refs, uint32_t chroma_fmt_idc)
+{
+    uint32_t luma_f[16];
+    uint32_t chroma_f[16];
+    if (num_refs > 16u)
+        return false;
+    for (uint32_t i = 0u; i < num_refs; i++) {
+        if (!a740_br_bit(br, &luma_f[i])) return false;
+        a740_bw_bit(bw, luma_f[i]);
+    }
+    if (chroma_fmt_idc != 0u) {
+        for (uint32_t i = 0u; i < num_refs; i++) {
+            if (!a740_br_bit(br, &chroma_f[i])) return false;
+            a740_bw_bit(bw, chroma_f[i]);
+        }
+    } else {
+        memset(chroma_f, 0, sizeof(chroma_f));
+    }
+    for (uint32_t i = 0u; i < num_refs; i++) {
+        if (luma_f[i]) {
+            int32_t dw = 0, off = 0;
+            if (!a740_br_se(br, &dw) || !a740_br_se(br, &off)) return false;
+            a740_bw_se(bw, dw);
+            a740_bw_se(bw, off);
+        }
+        if (chroma_f[i]) {
+            for (uint32_t j = 0u; j < 2u; j++) {
+                int32_t dw = 0, off = 0;
+                if (!a740_br_se(br, &dw) || !a740_br_se(br, &off)) return false;
+                a740_bw_se(bw, dw);
+                a740_bw_se(bw, off);
+            }
+        }
+    }
+    return true;
+}
+
+/* Rewrite an HEVC non-IDR slice header so SPS-indexed ST-RPS / LTRP references
+ * become self-contained inline RPS reconstructed from DXVA_PicParams_HEVC.
+ * This allows the synthesized SPS to remain invariant (num_short_term_ref_pic_sets=0,
+ * num_long_term_ref_pics_sps=0) across the entire CVS with zero DRC churn and full
+ * accuracy on ByteVC1 / VideoToolbox / HW-encoded HEVC streams. */
+static inline bool a740_dxva_hevc_rewrite_slice_annexb(
+    const A740DxvaPicParamsHEVC *pp,
+    const A740HevcCurRps        *rps,
+    uint32_t                     orig_n_st_rps,
+    uint32_t                     orig_n_lt,
+    uint32_t                     pic_w,
+    uint32_t                     pic_h,
+    uint32_t                     min_cb_log2,
+    uint8_t                     *out,
+    size_t                       out_cap,
+    size_t                      *pos,
+    const uint8_t               *slice,
+    size_t                       slice_len)
+{
+    size_t off = 0u;
+    if (slice_len >= 4u && slice[0] == 0u && slice[1] == 0u && slice[2] == 0u && slice[3] == 1u)
+        off = 4u;
+    else if (slice_len >= 3u && slice[0] == 0u && slice[1] == 0u && slice[2] == 1u)
+        off = 3u;
+    if (off + 3u > slice_len)
+        return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
+
+    const uint8_t *nal_hdr = slice + off;
+    uint8_t nal_type = (uint8_t)((nal_hdr[0] >> 1) & 0x3Fu);
+    /* Non-VCL or IDR_W_RADL(19) / IDR_N_LP(20) have no slice POC / RPS */
+    if (nal_type > 21u || nal_type == 19u || nal_type == 20u)
+        return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
+
+    const uint16_t fsi              = pp->wFormatAndSequenceInfoFlags;
+    const uint32_t chroma_fmt_idc   = (fsi >> 0) & 3u;
+    const uint32_t sep_color_plane  = (fsi >> 2) & 1u;
+    const uint32_t log2_max_poc_m4  = (fsi >> 9) & 0x0Fu;
+    const uint32_t poc_lsb_bits     = log2_max_poc_m4 + 4u;
+
+    const uint32_t cpt              = pp->dwCodingParamToolFlags;
+    const uint32_t sao_en           = (cpt >> 2) & 1u;
+    const uint32_t ltrp_present     = (cpt >> 17) & 1u;
+    const uint32_t sps_tmvp_en      = (cpt >> 18) & 1u;
+    const uint32_t dep_slices_en    = (cpt >> 20) & 1u;
+    const uint32_t out_flag_pres    = (cpt >> 21) & 1u;
+    const uint32_t extra_sh_bits    = (cpt >> 22) & 7u;
+    const uint32_t cabac_init_pres  = (cpt >> 26) & 1u;
+
+    const uint32_t csp              = pp->dwCodingSettingPicturePropertyFlags;
+    const uint32_t slice_ch_qp_pres = (csp >> 3) & 1u;
+    const uint32_t weighted_pred    = (csp >> 4) & 1u;
+    const uint32_t weighted_bipred  = (csp >> 5) & 1u;
+    const uint32_t tiles_en         = (csp >> 7) & 1u;
+    const uint32_t wpp_en           = (csp >> 8) & 1u;
+    const uint32_t lf_across_slices = (csp >> 11) & 1u;
+    const uint32_t db_override_en   = (csp >> 12) & 1u;
+    const uint32_t db_disabled      = (csp >> 13) & 1u;
+    const uint32_t lists_mod_pres   = (csp >> 14) & 1u;
+    const uint32_t sh_ext_pres      = (csp >> 15) & 1u;
+
+    A740BitReader br = { slice + off + 2u, slice_len - off - 2u, 0u, 0u, 0u };
+    uint8_t hdr_rbsp[2048];
+    A740BitWriter bw;
+    a740_bw_init(&bw, hdr_rbsp, sizeof(hdr_rbsp));
+
+    uint32_t v = 0u, first_slice = 0u, dep_slice = 0u, slice_type = 0u;
+    if (!a740_br_bit(&br, &first_slice)) goto fallback;
+    a740_bw_bit(&bw, first_slice);
+
+    if (nal_type >= 16u && nal_type <= 23u) {
+        if (!a740_br_bit(&br, &v)) goto fallback;
+        a740_bw_bit(&bw, v);
+    }
+    if (!a740_br_ue(&br, &v)) goto fallback;
+    a740_bw_ue(&bw, v); /* slice_pic_parameter_set_id */
+
+    if (!first_slice) {
+        if (dep_slices_en) {
+            if (!a740_br_bit(&br, &dep_slice)) goto fallback;
+            a740_bw_bit(&bw, dep_slice);
+        }
+        uint32_t ctb_log2   = min_cb_log2 + pp->log2_diff_max_min_luma_coding_block_size;
+        if (ctb_log2 > 6u) ctb_log2 = 6u;
+        uint32_t ctb_size   = 1u << ctb_log2;
+        uint32_t pic_w_ctbs = (pic_w + ctb_size - 1u) >> ctb_log2;
+        uint32_t pic_h_ctbs = (pic_h + ctb_size - 1u) >> ctb_log2;
+        uint32_t addr_bits  = a740_dxva_ceil_log2_u32(pic_w_ctbs * pic_h_ctbs);
+        if (addr_bits > 0u) {
+            if (!a740_br_bits(&br, addr_bits, &v)) goto fallback;
+            a740_bw_bits(&bw, v, addr_bits);
+        }
+    }
+    if (dep_slice) {
+        /* Dependent slice has no RPS fields at all */
+        return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
+    }
+
+    if (extra_sh_bits > 0u) {
+        if (!a740_br_bits(&br, extra_sh_bits, &v)) goto fallback;
+        a740_bw_bits(&bw, v, extra_sh_bits);
+    }
+    if (!a740_br_ue(&br, &slice_type) || slice_type > 2u) goto fallback;
+    a740_bw_ue(&bw, slice_type);
+
+    if (out_flag_pres) {
+        if (!a740_br_bit(&br, &v)) goto fallback;
+        a740_bw_bit(&bw, v);
+    }
+    if (sep_color_plane) {
+        if (!a740_br_bits(&br, 2u, &v)) goto fallback;
+        a740_bw_bits(&bw, v, 2u);
+    }
+
+    /* slice_pic_order_cnt_lsb */
+    if (!a740_br_bits(&br, poc_lsb_bits, &v)) goto fallback;
+    a740_bw_bits(&bw, v, poc_lsb_bits);
+
+    /* Consume original short_term_ref_pic_set_sps_flag + SPS idx or inline RPS */
+    uint32_t st_rps_sps_flag = 0u;
+    if (!a740_br_bit(&br, &st_rps_sps_flag)) goto fallback;
+    if (st_rps_sps_flag) {
+        uint32_t idx_bits = a740_dxva_ceil_log2_u32(orig_n_st_rps);
+        if (idx_bits > 0u && !a740_br_bits(&br, idx_bits, &v)) goto fallback;
+    } else {
+        uint32_t inter_pred = 0u;
+        if (orig_n_st_rps > 0u) {
+            if (!a740_br_bit(&br, &inter_pred)) goto fallback;
+        }
+        if (inter_pred) {
+            uint32_t delta_idx_m1 = 0u, delta_sign = 0u, abs_delta_m1 = 0u;
+            if (!a740_br_ue(&br, &delta_idx_m1) ||
+                !a740_br_bit(&br, &delta_sign) ||
+                !a740_br_ue(&br, &abs_delta_m1)) goto fallback;
+            uint32_t ndp = pp->ucNumDeltaPocsOfRefRpsIdx;
+            for (uint32_t j = 0u; j <= ndp; j++) {
+                uint32_t used_f = 0u, use_d = 0u;
+                if (!a740_br_bit(&br, &used_f)) goto fallback;
+                if (!used_f && !a740_br_bit(&br, &use_d)) goto fallback;
+            }
+        } else {
+            uint32_t n_neg = 0u, n_pos = 0u;
+            if (!a740_br_ue(&br, &n_neg) || !a740_br_ue(&br, &n_pos) ||
+                n_neg > 16u || n_pos > 16u) goto fallback;
+            for (uint32_t i = 0u; i < n_neg; i++) {
+                if (!a740_br_ue(&br, &v) || !a740_br_bit(&br, &v)) goto fallback;
+            }
+            for (uint32_t i = 0u; i < n_pos; i++) {
+                if (!a740_br_ue(&br, &v) || !a740_br_bit(&br, &v)) goto fallback;
+            }
+        }
+    }
+
+    /* Emit standalone inline short_term_ref_pic_set(0) (SPS has num_short_term_ref_pic_sets=0) */
+    a740_bw_bit(&bw, 0u); /* short_term_ref_pic_set_sps_flag = 0 */
+    a740_bw_ue(&bw, rps->num_neg);
+    a740_bw_ue(&bw, rps->num_pos);
+    for (uint32_t i = 0u; i < rps->num_neg; i++) {
+        uint32_t step = (i == 0u) ? rps->neg[0].delta : (rps->neg[i].delta - rps->neg[i - 1u].delta);
+        a740_bw_ue(&bw, step > 0u ? (step - 1u) : 0u);
+        a740_bw_bit(&bw, rps->neg[i].used);
+    }
+    for (uint32_t i = 0u; i < rps->num_pos; i++) {
+        uint32_t step = (i == 0u) ? rps->pos[0].delta : (rps->pos[i].delta - rps->pos[i - 1u].delta);
+        a740_bw_ue(&bw, step > 0u ? (step - 1u) : 0u);
+        a740_bw_bit(&bw, rps->pos[i].used);
+    }
+
+    /* Long-term reference pictures (convert any SPS-indexed LTRP to inline LTRP) */
+    uint32_t num_lt_curr = 0u;
+    if (ltrp_present) {
+        uint32_t num_lt_sps = 0u, num_lt_pics = 0u;
+        if (orig_n_lt > 0u) {
+            if (!a740_br_ue(&br, &num_lt_sps) || num_lt_sps > 16u) goto fallback;
+        }
+        if (!a740_br_ue(&br, &num_lt_pics) || num_lt_pics > 16u) goto fallback;
+        /* Synthesized SPS has num_long_term_ref_pics_sps = 0 -> omit num_long_term_sps */
+        a740_bw_ue(&bw, num_lt_sps + num_lt_pics);
+        uint32_t lt_idx_bits = a740_dxva_ceil_log2_u32(orig_n_lt);
+        for (uint32_t i = 0u; i < num_lt_sps + num_lt_pics; i++) {
+            uint32_t lsb = 0u, used_lt = 0u;
+            if (i < num_lt_sps) {
+                if (lt_idx_bits > 0u && !a740_br_bits(&br, lt_idx_bits, &v)) goto fallback;
+                if (i < rps->num_lt) {
+                    lsb     = rps->lt_poc_lsb[i];
+                    used_lt = rps->lt_used[i];
+                }
+                a740_bw_bits(&bw, lsb, poc_lsb_bits);
+                a740_bw_bit(&bw, used_lt);
+            } else {
+                if (!a740_br_bits(&br, poc_lsb_bits, &lsb) || !a740_br_bit(&br, &used_lt)) goto fallback;
+                a740_bw_bits(&bw, lsb, poc_lsb_bits);
+                a740_bw_bit(&bw, used_lt);
+            }
+            if (used_lt) num_lt_curr++;
+            uint32_t msb_pres = 0u;
+            if (!a740_br_bit(&br, &msb_pres)) goto fallback;
+            a740_bw_bit(&bw, msb_pres);
+            if (msb_pres) {
+                if (!a740_br_ue(&br, &v)) goto fallback;
+                a740_bw_ue(&bw, v);
+            }
+        }
+    }
+
+    uint32_t slice_tmvp_en = 0u;
+    if (sps_tmvp_en) {
+        if (!a740_br_bit(&br, &slice_tmvp_en)) goto fallback;
+        a740_bw_bit(&bw, slice_tmvp_en);
+    }
+    uint32_t slice_sao_luma = 0u, slice_sao_chroma = 0u;
+    if (sao_en) {
+        if (!a740_br_bit(&br, &slice_sao_luma)) goto fallback;
+        a740_bw_bit(&bw, slice_sao_luma);
+        if (chroma_fmt_idc != 0u) {
+            if (!a740_br_bit(&br, &slice_sao_chroma)) goto fallback;
+            a740_bw_bit(&bw, slice_sao_chroma);
+        }
+    }
+
+    if (slice_type == 0u || slice_type == 1u) {
+        uint32_t num_l0 = (uint32_t)pp->num_ref_idx_l0_default_active_minus1 + 1u;
+        uint32_t num_l1 = (uint32_t)pp->num_ref_idx_l1_default_active_minus1 + 1u;
+        uint32_t ovr = 0u;
+        if (!a740_br_bit(&br, &ovr)) goto fallback;
+        a740_bw_bit(&bw, ovr);
+        if (ovr) {
+            if (!a740_br_ue(&br, &v)) goto fallback;
+            a740_bw_ue(&bw, v);
+            num_l0 = v + 1u;
+            if (slice_type == 0u) {
+                if (!a740_br_ue(&br, &v)) goto fallback;
+                a740_bw_ue(&bw, v);
+                num_l1 = v + 1u;
+            }
+        }
+        uint32_t num_pic_total_curr = rps->num_st_curr + num_lt_curr;
+        if (lists_mod_pres && num_pic_total_curr > 1u) {
+            uint32_t list_bits = a740_dxva_ceil_log2_u32(num_pic_total_curr);
+            uint32_t mod_l0 = 0u;
+            if (!a740_br_bit(&br, &mod_l0)) goto fallback;
+            a740_bw_bit(&bw, mod_l0);
+            if (mod_l0) {
+                for (uint32_t i = 0u; i < num_l0; i++) {
+                    if (!a740_br_bits(&br, list_bits, &v)) goto fallback;
+                    a740_bw_bits(&bw, v, list_bits);
+                }
+            }
+            if (slice_type == 0u) {
+                uint32_t mod_l1 = 0u;
+                if (!a740_br_bit(&br, &mod_l1)) goto fallback;
+                a740_bw_bit(&bw, mod_l1);
+                if (mod_l1) {
+                    for (uint32_t i = 0u; i < num_l1; i++) {
+                        if (!a740_br_bits(&br, list_bits, &v)) goto fallback;
+                        a740_bw_bits(&bw, v, list_bits);
+                    }
+                }
+            }
+        }
+        if (slice_type == 0u) {
+            if (!a740_br_bit(&br, &v)) goto fallback;
+            a740_bw_bit(&bw, v); /* mvd_l1_zero_flag */
+        }
+        if (cabac_init_pres) {
+            if (!a740_br_bit(&br, &v)) goto fallback;
+            a740_bw_bit(&bw, v); /* cabac_init_flag */
+        }
+        if (slice_tmvp_en) {
+            uint32_t col_from_l0 = 1u;
+            if (slice_type == 0u) {
+                if (!a740_br_bit(&br, &col_from_l0)) goto fallback;
+                a740_bw_bit(&bw, col_from_l0);
+            }
+            if ((col_from_l0 && num_l0 > 1u) || (!col_from_l0 && num_l1 > 1u)) {
+                if (!a740_br_ue(&br, &v)) goto fallback;
+                a740_bw_ue(&bw, v); /* collocated_ref_idx */
+            }
+        }
+        if ((weighted_pred && slice_type == 1u) || (weighted_bipred && slice_type == 0u)) {
+            int32_t sv = 0;
+            if (!a740_br_ue(&br, &v)) goto fallback;
+            a740_bw_ue(&bw, v); /* luma_log2_weight_denom */
+            if (chroma_fmt_idc != 0u) {
+                if (!a740_br_se(&br, &sv)) goto fallback;
+                a740_bw_se(&bw, sv); /* delta_chroma_log2_weight_denom */
+            }
+            if (!a740_dxva_copy_pwt_list(&br, &bw, num_l0, chroma_fmt_idc)) goto fallback;
+            if (slice_type == 0u) {
+                if (!a740_dxva_copy_pwt_list(&br, &bw, num_l1, chroma_fmt_idc)) goto fallback;
+            }
+        }
+        if (!a740_br_ue(&br, &v)) goto fallback;
+        a740_bw_ue(&bw, v); /* five_minus_max_num_merge_cand */
+    }
+
+    int32_t sv = 0;
+    if (!a740_br_se(&br, &sv)) goto fallback;
+    a740_bw_se(&bw, sv); /* slice_qp_delta */
+    if (slice_ch_qp_pres) {
+        if (!a740_br_se(&br, &sv)) goto fallback;
+        a740_bw_se(&bw, sv); /* slice_cb_qp_offset */
+        if (!a740_br_se(&br, &sv)) goto fallback;
+        a740_bw_se(&bw, sv); /* slice_cr_qp_offset */
+    }
+
+    uint32_t slice_db_dis = db_disabled;
+    if (db_override_en) {
+        uint32_t db_ovr = 0u;
+        if (!a740_br_bit(&br, &db_ovr)) goto fallback;
+        a740_bw_bit(&bw, db_ovr);
+        if (db_ovr) {
+            if (!a740_br_bit(&br, &slice_db_dis)) goto fallback;
+            a740_bw_bit(&bw, slice_db_dis);
+            if (!slice_db_dis) {
+                if (!a740_br_se(&br, &sv)) goto fallback;
+                a740_bw_se(&bw, sv); /* slice_beta_offset_div2 */
+                if (!a740_br_se(&br, &sv)) goto fallback;
+                a740_bw_se(&bw, sv); /* slice_tc_offset_div2 */
+            }
+        }
+    }
+    if (lf_across_slices && (slice_sao_luma || slice_sao_chroma || !slice_db_dis)) {
+        if (!a740_br_bit(&br, &v)) goto fallback;
+        a740_bw_bit(&bw, v);
+    }
+
+    if (tiles_en || wpp_en) {
+        uint32_t num_ep = 0u;
+        if (!a740_br_ue(&br, &num_ep) || num_ep > 1024u) goto fallback;
+        a740_bw_ue(&bw, num_ep);
+        if (num_ep > 0u) {
+            uint32_t olen_m1 = 0u;
+            if (!a740_br_ue(&br, &olen_m1) || olen_m1 > 31u) goto fallback;
+            a740_bw_ue(&bw, olen_m1);
+            for (uint32_t i = 0u; i < num_ep; i++) {
+                if (!a740_br_bits(&br, olen_m1 + 1u, &v)) goto fallback;
+                a740_bw_bits(&bw, v, olen_m1 + 1u);
+            }
+        }
+    }
+    if (sh_ext_pres) {
+        uint32_t ext_len = 0u;
+        if (!a740_br_ue(&br, &ext_len) || ext_len > 256u) goto fallback;
+        a740_bw_ue(&bw, ext_len);
+        for (uint32_t i = 0u; i < ext_len; i++) {
+            if (!a740_br_bits(&br, 8u, &v)) goto fallback;
+            a740_bw_bits(&bw, v, 8u);
+        }
+    }
+
+    /* HEVC §7.3.6.1 byte_alignment(): 1 bit followed by 0 bits to byte boundary */
+    if (!a740_br_bit(&br, &v) || v != 1u) goto fallback;
+    while (br.bit_pos != 0u) {
+        if (!a740_br_bit(&br, &v) || v != 0u) goto fallback;
+    }
+    a740_bw_rbsp_trailing(&bw);
+    size_t hdr_len = a740_bw_bytes(&bw);
+    if (hdr_len == 0u) goto fallback;
+
+    /* Emit 00 00 00 01 + 2-byte NAL header + emulation-prevented rewritten header */
+    if (*pos + 6u > out_cap)
+        return false;
+    out[(*pos)++] = 0x00u;
+    out[(*pos)++] = 0x00u;
+    out[(*pos)++] = 0x00u;
+    out[(*pos)++] = 0x01u;
+    out[(*pos)++] = nal_hdr[0];
+    out[(*pos)++] = nal_hdr[1];
+
+    unsigned out_zeros = 0u;
+    for (size_t i = 0u; i < hdr_len; i++) {
+        uint8_t b = hdr_rbsp[i];
+        if (out_zeros == 2u && b <= 0x03u) {
+            if (*pos >= out_cap) return false;
+            out[(*pos)++] = 0x03u;
+            out_zeros = 0u;
+        }
+        if (*pos >= out_cap) return false;
+        out[(*pos)++] = b;
+        out_zeros = (b == 0x00u) ? (out_zeros < 2u ? out_zeros + 1u : 2u) : 0u;
+    }
+
+    /* Synchronize EBSP zero-run state across the header -> CABAC seam, then memcpy */
+    unsigned in_zeros = br.zeros;
+    size_t rpos = br.byte_pos;
+    while (rpos < br.len && (in_zeros > 0u || out_zeros > 0u)) {
+        if (in_zeros >= 2u && br.buf[rpos] == 0x03u) {
+            rpos++;
+            in_zeros = 0u;
+            continue;
+        }
+        uint8_t b = br.buf[rpos++];
+        in_zeros = (b == 0x00u) ? (in_zeros < 2u ? in_zeros + 1u : 2u) : 0u;
+        if (out_zeros == 2u && b <= 0x03u) {
+            if (*pos >= out_cap) return false;
+            out[(*pos)++] = 0x03u;
+            out_zeros = 0u;
+        }
+        if (*pos >= out_cap) return false;
+        out[(*pos)++] = b;
+        out_zeros = (b == 0x00u) ? (out_zeros < 2u ? out_zeros + 1u : 2u) : 0u;
+    }
+    size_t tail_len = br.len - rpos;
+    if (tail_len > 0u) {
+        if (*pos + tail_len > out_cap)
+            return false;
+        memcpy(out + *pos, br.buf + rpos, tail_len);
+        *pos += tail_len;
+    }
+    return true;
+
+fallback:
+    return a740_dxva_emit_slice_annexb(out, out_cap, pos, slice, slice_len);
+}
+
 static inline size_t a740_dxva_synth_hevc(
     const A740DxvaPicParamsHEVC *pp,
     const A740DxvaQmatrixHEVC   *qm,
@@ -1141,25 +1721,19 @@ static inline size_t a740_dxva_synth_hevc(
         a740_bw_bit(&bw, pcm_lf_dis);
     }
 
-    uint32_t n_st_rps = pp->num_short_term_ref_pic_sets;
-    if (n_st_rps > 64u) n_st_rps = 64u;
-    a740_bw_ue(&bw, n_st_rps);
-    for (uint32_t i = 0u; i < n_st_rps; i++) {
-        if (i > 0u)
-            a740_bw_bit(&bw, 0u); /* inter_ref_pic_set_prediction_flag */
-        a740_bw_ue(&bw, 0u);      /* num_negative_pics */
-        a740_bw_ue(&bw, 0u);      /* num_positive_pics */
-    }
+    const uint32_t orig_n_st_rps = (pp->num_short_term_ref_pic_sets > 64u) ? 64u : pp->num_short_term_ref_pic_sets;
+    const uint32_t orig_n_lt     = (ltrp_present && pp->num_long_term_ref_pics_sps > 0u)
+                                 ? ((pp->num_long_term_ref_pics_sps > 32u) ? 32u : pp->num_long_term_ref_pics_sps)
+                                 : 0u;
+    const bool rewrite_rps       = (orig_n_st_rps > 0u || orig_n_lt > 0u);
+
+    /* Always emit 0 SPS ST-RPS / 0 SPS LTRP when rewriting slices to standalone
+     * inline RPS so the synthesized SPS remains 100% invariant across the CVS. */
+    a740_bw_ue(&bw, 0u); /* num_short_term_ref_pic_sets = 0 */
 
     a740_bw_bit(&bw, ltrp_present);
     if (ltrp_present) {
-        uint32_t n_lt = pp->num_long_term_ref_pics_sps;
-        if (n_lt > 32u) n_lt = 32u;
-        a740_bw_ue(&bw, n_lt);
-        for (uint32_t i = 0u; i < n_lt; i++) {
-            a740_bw_bits(&bw, 0u, log2_max_poc_m4 + 4u);
-            a740_bw_bit(&bw, 0u);
-        }
+        a740_bw_ue(&bw, 0u); /* num_long_term_ref_pics_sps = 0 */
     }
     a740_bw_bit(&bw, sps_tmvp_en);
     a740_bw_bit(&bw, strong_smooth);
@@ -1241,6 +1815,10 @@ static inline size_t a740_dxva_synth_hevc(
         return 0u;
 
     /* ---- Emit slices using DXVA_Slice_HEVC_Short ---- */
+    A740HevcCurRps cur_rps;
+    if (rewrite_rps)
+        a740_dxva_hevc_build_cur_rps(pp, log2_max_poc_m4 + 4u, &cur_rps);
+
     if (slices && num_slices > 0u) {
         size_t emitted = 0u;
         for (size_t i = 0u; i < num_slices; i++) {
@@ -1248,14 +1826,24 @@ static inline size_t a740_dxva_synth_hevc(
             size_t sln = slices[i].SliceBytesInBuffer;
             if (sln == 0u || loc > bs_len || sln > bs_len - loc)
                 continue;
-            if (!a740_dxva_emit_slice_annexb(out, out_cap, &pos, bs + loc, sln))
+            bool ok = rewrite_rps
+                ? a740_dxva_hevc_rewrite_slice_annexb(pp, &cur_rps, orig_n_st_rps, orig_n_lt,
+                                                      pic_w, pic_h, min_cb_log2,
+                                                      out, out_cap, &pos, bs + loc, sln)
+                : a740_dxva_emit_slice_annexb(out, out_cap, &pos, bs + loc, sln);
+            if (!ok)
                 return 0u;
             emitted++;
         }
         if (emitted == 0u)
             return 0u;
     } else {
-        if (!a740_dxva_emit_slice_annexb(out, out_cap, &pos, bs, bs_len))
+        bool ok = rewrite_rps
+            ? a740_dxva_hevc_rewrite_slice_annexb(pp, &cur_rps, orig_n_st_rps, orig_n_lt,
+                                                  pic_w, pic_h, min_cb_log2,
+                                                  out, out_cap, &pos, bs, bs_len)
+            : a740_dxva_emit_slice_annexb(out, out_cap, &pos, bs, bs_len);
+        if (!ok)
             return 0u;
     }
 
