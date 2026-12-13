@@ -804,28 +804,49 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
                             src->base.pResource == dst->base.pResource);
 
         bool done = false;
+        HRESULT blt_hr = S_OK;
         if (need_shader && src_w > 0u && src_h > 0u && dst_w > 0u && dst_h > 0u) {
-            if (SUCCEEDED(a740_dxgi_blt_stretch(device, dst, pArgs->DstSubresource,
-                                                src, pArgs->SrcSubresource, pArgs))) {
+            blt_hr = a740_dxgi_blt_stretch(device, dst, pArgs->DstSubresource,
+                                           src, pArgs->SrcSubresource, pArgs);
+            if (SUCCEEDED(blt_hr)) {
                 done = true;
             }
         }
         if (!done && src_w > 0u && src_h > 0u && dst_w > 0u && dst_h > 0u) {
-            UINT cw = src_w < dst_w ? src_w : dst_w;
-            UINT ch = src_h < dst_h ? src_h : dst_h;
-            D3D11_BOX src_box = {
-                .left   = pArgs->SrcLeft,
-                .top    = pArgs->SrcTop,
-                .front  = 0,
-                .right  = pArgs->SrcLeft + cw,
-                .bottom = pArgs->SrcTop  + ch,
-                .back   = 1,
-            };
-            ID3D11DeviceContext1_CopySubresourceRegion(
-                device->base.pCtx1,
-                dst->base.pResource, pArgs->DstSubresource,
-                pArgs->DstLeft, pArgs->DstTop, 0,
-                src->base.pResource, pArgs->SrcSubresource, &src_box);
+            bool can_raw_copy = (!need_rotate && !pArgs->Flags.Convert &&
+                                 src_w == dst_w && src_h == dst_h &&
+                                 src->base.Format == dst->base.Format &&
+                                 src->base.SampleDesc.Count <= 1u &&
+                                 dst->base.SampleDesc.Count <= 1u &&
+                                 src->base.pResource != dst->base.pResource);
+            if (!need_shader || can_raw_copy) {
+                UINT cw = src_w < dst_w ? src_w : dst_w;
+                UINT ch = src_h < dst_h ? src_h : dst_h;
+                D3D11_BOX src_box = {
+                    .left   = pArgs->SrcLeft,
+                    .top    = pArgs->SrcTop,
+                    .front  = 0,
+                    .right  = pArgs->SrcLeft + cw,
+                    .bottom = pArgs->SrcTop  + ch,
+                    .back   = 1,
+                };
+                ID3D11DeviceContext1_CopySubresourceRegion(
+                    device->base.pCtx1,
+                    dst->base.pResource, pArgs->DstSubresource,
+                    pArgs->DstLeft, pArgs->DstTop, 0,
+                    src->base.pResource, pArgs->SrcSubresource, &src_box);
+                done = true;
+            } else {
+                A740_ERR("Blt1: shader path failed (rot=%u conv=%u %ux%u->%ux%u fmt %u->%u) hr=0x%08lx",
+                         (unsigned)pArgs->Rotate, (unsigned)pArgs->Flags.Convert,
+                         src_w, src_h, dst_w, dst_h,
+                         (unsigned)src->base.Format, (unsigned)dst->base.Format,
+                         (unsigned long)blt_hr);
+                if (device->base.presentLockInit)
+                    LeaveCriticalSection(&device->base.presentLock);
+                InterlockedDecrement(&device->base.presentInFlight);
+                return FAILED(blt_hr) ? blt_hr : E_FAIL;
+            }
         }
     }
 
@@ -899,8 +920,12 @@ HRESULT APIENTRY a740_dxgi_set_display_mode(DXGI_DDI_ARG_SETDISPLAYMODE *pArgs) 
     A740D11Resource *res  = (A740D11Resource *)(uintptr_t)pArgs->hResource;
     A740_INFO("SetDisplayMode: res=%p alloc=0x%x %ux%u",
               (void *)res, (unsigned)res->base.hKMAllocation, res->base.Width, res->base.Height);
-    if (!res->base.hKMAllocation || !device->base.KTCallbacks.pfnSetDisplayModeCb)
-        return S_OK;
+    if (!res->base.hKMAllocation || !device->base.KTCallbacks.pfnSetDisplayModeCb) {
+        A740_ERR("SetDisplayMode: missing alloc=0x%x or SetDisplayModeCb=%p",
+                 (unsigned)res->base.hKMAllocation,
+                 (void *)(uintptr_t)device->base.KTCallbacks.pfnSetDisplayModeCb);
+        return E_FAIL;
+    }
 
     D3DDDICB_SETDISPLAYMODE dm = {0};
     dm.hPrimaryAllocation = res->base.hKMAllocation;

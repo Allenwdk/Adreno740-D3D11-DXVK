@@ -632,6 +632,9 @@ VOID APIENTRY a740_create_resource(
         if (is_primary) {
             ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
             ta.reserved[3] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+            a740_d11_pack_primary_rotation(
+                &ta, (uint32_t)pArgs->pPrimaryDesc->ModeDesc.Rotation,
+                (pArgs->pPrimaryDesc->Flags & 0x2u /* DXGI_DDI_PRIMARY_NONPREROTATED */) != 0u);
         }
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
@@ -688,6 +691,12 @@ VOID APIENTRY a740_create_resource(
     }
 
     D3D11_SUBRESOURCE_DATA *init_data = tritonBuildInitData(pArgs);
+    if (pArgs->pInitialDataUP != NULL && init_data == NULL) {
+        A740_ERR("CreateResource: failed to build initial subresource data (%ux%u)",
+                 resource->base.Width, resource->base.Height);
+        tritonSetError(&device->base, E_OUTOFMEMORY);
+        return;
+    }
     HRESULT hr = E_FAIL;
 
     /* Zero-copy WDDM KMD shared / primary / presentable 2D textures */
@@ -782,6 +791,11 @@ VOID APIENTRY a740_create_resource(
              * which are unused for single-plane RGB primaries. */
             ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
             ta.reserved[3] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+        }
+        if (is_primary) {
+            a740_d11_pack_primary_rotation(
+                &ta, (uint32_t)pArgs->pPrimaryDesc->ModeDesc.Rotation,
+                (pArgs->pPrimaryDesc->Flags & 0x2u /* DXGI_DDI_PRIMARY_NONPREROTATED */) != 0u);
         }
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
@@ -1102,7 +1116,19 @@ VOID APIENTRY a740_open_resource(
     }
 
     if (hAlloc != 0) {
-        if (SUCCEEDED(a740_make_resident(device, hAlloc)) && device->base.hPagingQueue != 0)
+        hr = a740_make_resident(device, hAlloc);
+        if (FAILED(hr)) {
+            A740_ERR("OpenResource: MakeResident failed alloc=0x%x bo=%u hr=0x%08lx",
+                     (unsigned)hAlloc, a->bo, (unsigned long)hr);
+            ID3D11Texture2D_Release(tex);
+            device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
+            device->vk_FreeMemory(device->vk_dev, resource->vk_memory, NULL);
+            resource->vk_image = VK_NULL_HANDLE;
+            resource->vk_memory = VK_NULL_HANDLE;
+            tritonSetError(&device->base, hr);
+            return;
+        }
+        if (device->base.hPagingQueue != 0)
             resource->is_resident = TRUE;
     }
 

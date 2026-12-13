@@ -172,6 +172,21 @@ static void test_optimal_shared_tiling_and_storage_bit(void) {
     CHECK(a740_d11_dxgi_from_alloc(&prim) == A740_DXGI_FORMAT_R8G8B8A8_UNORM);
     CHECK(prim.reserved[1] == A740_DXGI_FORMAT_R8G8B8A8_UNORM);
     CHECK(prim.reserved[2] == 120u && prim.reserved[3] == 1u);
+
+    /* Primary display-mode rotation metadata in flags[10:8] + NONPREROTATED bit 11
+     * must preserve PRIMARY/PRESENT flags and never clobber reserved[0..4]. */
+    for (uint32_t r = 1u; r <= 4u; r++) {
+        a740_d11_pack_primary_rotation(&prim, r, r == 3u);
+        CHECK((prim.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u);
+        CHECK(((prim.flags & TOPAZGPU_ALLOC_ROT_MASK) >> TOPAZGPU_ALLOC_ROT_SHIFT) == r);
+        CHECK(((prim.flags & TOPAZGPU_ALLOC_NONPREROT) != 0u) == (r == 3u));
+        CHECK(prim.reserved[1] == A740_DXGI_FORMAT_R8G8B8A8_UNORM);
+        CHECK(prim.reserved[2] == 120u && prim.reserved[3] == 1u);
+    }
+    a740_d11_pack_primary_rotation(&prim, 0u, false);
+    CHECK(((prim.flags & TOPAZGPU_ALLOC_ROT_MASK) >> TOPAZGPU_ALLOC_ROT_SHIFT) == 0u);
+    CHECK((prim.flags & TOPAZGPU_ALLOC_NONPREROT) == 0u);
+    CHECK((prim.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u);
     g_tests_run++;
 }
 
