@@ -1235,6 +1235,29 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
             SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
             (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
             (void)a740_sync_gpu_done(device);
+        } else if (!deferred && device->retire_lock_init &&
+                   device->base.pDev1 &&
+                   FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            /* Device is already lost: defer external VkImage/VkDeviceMemory release
+             * to DestroyDevice (after ClearState/Flush) so an unwinding DXVK CS thread
+             * never touches freed Vulkan objects. */
+            A740D11RetiredVk *item = (A740D11RetiredVk *)malloc(sizeof(*item));
+            if (item) {
+                item->next        = NULL;
+                item->vk_image    = resource->vk_image;
+                item->vk_memory   = resource->vk_memory;
+                item->fence_value = 0ULL;
+                resource->vk_image  = VK_NULL_HANDLE;
+                resource->vk_memory = VK_NULL_HANDLE;
+                EnterCriticalSection(&device->retire_lock);
+                if (device->retired_tail)
+                    device->retired_tail->next = item;
+                else
+                    device->retired_head = item;
+                device->retired_tail = item;
+                device->retired_count++;
+                LeaveCriticalSection(&device->retire_lock);
+            }
         }
     }
     if (resource->vk_image != VK_NULL_HANDLE && device->vk_DestroyImage) {

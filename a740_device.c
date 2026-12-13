@@ -484,10 +484,29 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
     /* Drain any in-flight present calls before tearing down locks or COM objects. */
     if (device->base.presentLockInit) {
         DWORD start = GetTickCount();
+        BOOL drained = TRUE;
         while (InterlockedCompareExchange(&device->base.presentInFlight, 0, 0) > 0) {
-            if (GetTickCount() - start > TRITON_PRESENT_DRAIN_MS)
+            if (GetTickCount() - start > TRITON_PRESENT_DRAIN_MS) {
+                drained = FALSE;
                 break;
+            }
             Sleep(1);
+        }
+        if (!drained) {
+            A740_ERR("DestroyDevice: presentInFlight=%ld did not drain in %u ms; skipping unsafe teardown",
+                     (long)InterlockedCompareExchange(&device->base.presentInFlight, 0, 0),
+                     (unsigned)TRITON_PRESENT_DRAIN_MS);
+            device->base.presentFenceReady = FALSE;
+            device->base.presentFenceDisabled = TRUE;
+            return;
+        }
+
+        /* Unbind all active pipeline views and flush DXVK's immediate context
+         * BEFORE reaping external VkImage/VkDeviceMemory handles, so even on
+         * DEVICE_REMOVED teardown DXVK's CS thread never touches a destroyed VkImage. */
+        if (device->base.pCtx1) {
+            ID3D11DeviceContext1_ClearState(device->base.pCtx1);
+            ID3D11DeviceContext1_Flush(device->base.pCtx1);
         }
 
         /* Drain deferred external VkImage/VkDeviceMemory retirements completely before
