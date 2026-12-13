@@ -49,6 +49,14 @@ extern "C" {
  * on an optimal shared texture (consumer must match so Turnip UBWC eligibility agrees). */
 #define A740_D11_ALLOC_OPT_STORAGE_BIT (1u << 24)
 
+/* Primary display-mode rotation (D3DDDI_ROTATION 1..4) in topazgpu_alloc::flags[10:8]
+ * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11 (ABI-compatible with 64-byte struct). */
+#ifndef TOPAZGPU_ALLOC_ROT_SHIFT
+#define TOPAZGPU_ALLOC_ROT_SHIFT     8u
+#define TOPAZGPU_ALLOC_ROT_MASK      (7u << TOPAZGPU_ALLOC_ROT_SHIFT)
+#define TOPAZGPU_ALLOC_NONPREROT     (1u << 11)
+#endif
+
 /* Portable DXGI_FORMAT numeric constants matching dxgiformat.h */
 #define A740_DXGI_FORMAT_UNKNOWN                  0u
 #define A740_DXGI_FORMAT_R32G32B32A32_TYPELESS    1u
@@ -487,6 +495,17 @@ static inline bool a740_d11_pack_alloc(
                        ((array_size & 0xFFu) << 8) |
                        ((sample_count & 0xFFu) << 16);
     return true;
+}
+
+static inline void a740_d11_pack_primary_rotation(
+    struct topazgpu_alloc *out, uint32_t rotation, bool non_prerotated) {
+    if (!out)
+        return;
+    out->flags &= ~(TOPAZGPU_ALLOC_ROT_MASK | TOPAZGPU_ALLOC_NONPREROT);
+    if (rotation >= 1u && rotation <= 4u)
+        out->flags |= (rotation << TOPAZGPU_ALLOC_ROT_SHIFT);
+    if (non_prerotated)
+        out->flags |= TOPAZGPU_ALLOC_NONPREROT;
 }
 
 static inline uint32_t a740_d11_augment_format_support(uint32_t dxgi_fmt, uint32_t base_support) {
