@@ -1351,6 +1351,11 @@ HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pA
                 LeaveCriticalSection(&device->base.kmCtxLock);
         }
         InterlockedDecrement(&device->base.presentInFlight);
+        if (SUCCEEDED(hr)) {
+            if (device->retired_count > 0u)
+                a740_reap_retired_vk(device, FALSE);
+            tritonPerformAmortizedProcessing(&device->base);
+        }
         return hr;
     }
 
@@ -1438,6 +1443,11 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
                 LeaveCriticalSection(&device->base.kmCtxLock);
         }
         InterlockedDecrement(&device->base.presentInFlight);
+        if (SUCCEEDED(hr)) {
+            if (device->retired_count > 0u)
+                a740_reap_retired_vk(device, FALSE);
+            tritonPerformAmortizedProcessing(&device->base);
+        }
         return hr;
     }
 
@@ -1473,6 +1483,11 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
                 LeaveCriticalSection(&device->base.kmCtxLock);
         }
         InterlockedDecrement(&device->base.presentInFlight);
+        if (SUCCEEDED(hr)) {
+            if (device->retired_count > 0u)
+                a740_reap_retired_vk(device, FALSE);
+            tritonPerformAmortizedProcessing(&device->base);
+        }
         return hr;
     }
 
