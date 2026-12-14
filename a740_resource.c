@@ -25,14 +25,13 @@
 static HRESULT a740_ensure_paging_queue_locked(A740D11Device *device) {
     if (device->base.hPagingQueue != 0)
         return S_OK;
-    if (device->base.PagingQueueTried)
-        return S_FALSE;
-    device->base.PagingQueueTried = TRUE;
-
     if (!device->base.KTCallbacks.pfnCreatePagingQueueCb ||
         !device->base.KTCallbacks.pfnMakeResidentCb) {
         return S_FALSE;
     }
+    if (device->base.PagingQueueTried)
+        return E_FAIL;
+    device->base.PagingQueueTried = TRUE;
 
     D3DDDICB_CREATEPAGINGQUEUE cpq = {0};
     cpq.Priority             = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
@@ -41,7 +40,7 @@ static HRESULT a740_ensure_paging_queue_locked(A740D11Device *device) {
     if (FAILED(hr) || cpq.hPagingQueue == 0) {
         A740_WARN("CreatePagingQueueCb failed hr=0x%08lx pq=0x%x",
                   (unsigned long)hr, (unsigned)cpq.hPagingQueue);
-        return FAILED(hr) ? hr : S_FALSE;
+        return FAILED(hr) ? hr : E_FAIL;
     }
 
     device->base.hPagingQueue  = cpq.hPagingQueue;
@@ -94,7 +93,7 @@ HRESULT a740_make_resident(A740D11Device *device, D3DKMT_HANDLE hAlloc) {
                 Sleep(0);
             hr = (*fence_va >= mr.PagingFenceValue) ? S_OK : E_FAIL;
         } else {
-            hr = S_OK;
+            hr = E_FAIL;
         }
     }
     if (FAILED(hr)) {
@@ -405,7 +404,9 @@ static HRESULT a740_create_or_import_vk_image(
     if (vkr != VK_SUCCESS) {
         A740_ERR("vkCreateImage failed: fmt=%u %ux%u tiling=%d res=%s",
                  (unsigned)desc->Format, desc->Width, desc->Height, (int)tiling, a740_vk_result_str(vkr));
-        return E_OUTOFMEMORY;
+        return (vkr == VK_ERROR_OUT_OF_HOST_MEMORY || vkr == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            ? E_OUTOFMEMORY
+            : (vkr == VK_ERROR_DEVICE_LOST ? (HRESULT)0x887A0005L /* DXGI_ERROR_DEVICE_REMOVED */ : E_FAIL);
     }
 
     VkImageMemoryRequirementsInfo2 req_info = {
@@ -420,7 +421,7 @@ static HRESULT a740_create_or_import_vk_image(
     int mem_idx = a740_find_mem_type(device, 0, req.memoryRequirements.memoryTypeBits);
     if (mem_idx < 0) {
         device->vk_DestroyImage(device->vk_dev, img, NULL);
-        return E_OUTOFMEMORY;
+        return E_FAIL;
     }
 
     VkMemoryDedicatedAllocateInfo dedicated = {
@@ -452,7 +453,15 @@ static HRESULT a740_create_or_import_vk_image(
         A740_ERR("vkAllocateMemory(import=%u size=%llu) failed: %s",
                  import_bo, (unsigned long long)req.memoryRequirements.size, a740_vk_result_str(vkr));
         device->vk_DestroyImage(device->vk_dev, img, NULL);
-        return E_OUTOFMEMORY;
+        /* Never map VK_ERROR_INVALID_EXTERNAL_HANDLE to E_OUTOFMEMORY: dwmcore.dll calls
+         * TerminateProcessOnMemoryExhaustion (0xC00001AD) on E_OUTOFMEMORY from OpenResource! */
+        if (vkr == VK_ERROR_OUT_OF_HOST_MEMORY || vkr == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            return E_OUTOFMEMORY;
+        if (vkr == VK_ERROR_DEVICE_LOST)
+            return (HRESULT)0x887A0005L /* DXGI_ERROR_DEVICE_REMOVED */;
+        if (vkr == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+            return E_INVALIDARG;
+        return E_FAIL;
     }
 
     VkBindImageMemoryInfo bind_info = {
@@ -466,7 +475,9 @@ static HRESULT a740_create_or_import_vk_image(
         A740_ERR("vkBindImageMemory2 failed: %s", a740_vk_result_str(vkr));
         device->vk_FreeMemory(device->vk_dev, mem, NULL);
         device->vk_DestroyImage(device->vk_dev, img, NULL);
-        return E_OUTOFMEMORY;
+        return (vkr == VK_ERROR_OUT_OF_HOST_MEMORY || vkr == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            ? E_OUTOFMEMORY
+            : (vkr == VK_ERROR_DEVICE_LOST ? (HRESULT)0x887A0005L /* DXGI_ERROR_DEVICE_REMOVED */ : E_FAIL);
     }
 
     if (import_bo == 0u && out_gem_bo != NULL) {
@@ -481,7 +492,13 @@ static HRESULT a740_create_or_import_vk_image(
             A740_ERR("vkGetMemoryWin32HandleKHR failed: %s", a740_vk_result_str(vkr));
             device->vk_FreeMemory(device->vk_dev, mem, NULL);
             device->vk_DestroyImage(device->vk_dev, img, NULL);
-            return E_OUTOFMEMORY;
+            if (vkr == VK_ERROR_OUT_OF_HOST_MEMORY || vkr == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                return E_OUTOFMEMORY;
+            if (vkr == VK_ERROR_DEVICE_LOST)
+                return (HRESULT)0x887A0005L /* DXGI_ERROR_DEVICE_REMOVED */;
+            if (vkr == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+                return E_INVALIDARG;
+            return E_FAIL;
         }
         *out_gem_bo = (uint32_t)(uintptr_t)raw_h;
     }
@@ -1155,7 +1172,7 @@ void a740_reap_retired_vk(A740D11Device *device, BOOL force_drain) {
     A740D11RetiredVk *cur  = device->retired_head;
     while (cur) {
         A740D11RetiredVk *next = cur->next;
-        if (force_drain || cur->fence_value <= completed) {
+        if (force_drain || (cur->fence_value != 0ULL && cur->fence_value <= completed)) {
             if (prev)
                 prev->next = next;
             else
