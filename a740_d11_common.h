@@ -154,7 +154,7 @@ typedef struct A740D11Device {
     A740WsiShellHook        *wsi_shell;
 
     /* Active DXVA AV1 decoders on this device (for 1-frame deferred exact refresh_frame_flags flush) */
-    void                    *av1_decoders[8];
+    void                    *av1_decoders[16];
     UINT                     av1_decoder_count;
 
     /* Pinned Turnip Vulkan handles shared with DXVK */
