@@ -48,14 +48,15 @@ struct A740VideoDecoderOutputView {
 #define A740_VIDEO_PENDING_SLOTS 32u
 
 struct A740PendingDpbSlot {
-    uint64_t        tag;
-    ID3D11Resource *pResource;
-    UINT            width;
-    UINT            height;
-    DXGI_FORMAT     format;
-    UINT            mipLevels;
-    UINT            mipSlice;
-    UINT            firstArraySlice;
+    uint64_t               tag;
+    const A740D11Resource *pRes;
+    ID3D11Resource        *pResource;
+    UINT                   width;
+    UINT                   height;
+    DXGI_FORMAT            format;
+    UINT                   mipLevels;
+    UINT                   mipSlice;
+    UINT                   firstArraySlice;
 };
 
 struct A740VideoZcSlot {
@@ -203,6 +204,21 @@ static bool a740_video_zc_enabled(void) {
         s_zc = (n > 0 && buf[0] == '0') ? 0 : 1;
     }
     return s_zc != 0;
+}
+
+static bool a740_video_async_zc_enabled(void) {
+    static int s_async = -1;
+    if (s_async < 0) {
+        char buf[16];
+        /* Default ON: pipelines up to 3 hardware-decoded frames in Iris v3 using
+         * IRIS_DECODE_FLAG_NONBLOCK so multi-frame AV1/HEVC/H.264 pyramid bursts
+         * never block Chromium's GPU compositor thread synchronously. Drains on
+         * demand right before VideoProcessorBlt / Copy / SRV consumption.
+         * Set ADRENO_D3D11_VIDEO_ASYNC_ZC=0 for A/B diagnostics. */
+        DWORD n = GetEnvironmentVariableA("ADRENO_D3D11_VIDEO_ASYNC_ZC", buf, sizeof(buf));
+        s_async = (n > 0 && buf[0] == '0') ? 0 : 1;
+    }
+    return s_async != 0;
 }
 
 static bool a740_video_av1_dxva_enabled(void) {
@@ -452,8 +468,7 @@ static HRESULT APIENTRY Video_CreateDecoder(
             resp.output_width, pCreate->Desc.SampleWidth,
             dec->outHeight, resp.output_size, dec->is10Bit);
     }
-    if (codec == A740_IRIS_CODEC_AV1 && dev &&
-        dev->av1_decoder_count < ARRAY_SIZE(dev->av1_decoders)) {
+    if (dev && dev->av1_decoder_count < ARRAY_SIZE(dev->av1_decoders)) {
         dev->av1_decoders[dev->av1_decoder_count++] = dec;
     }
     A740_INFO("d3d11video: Iris HW session=%u codec=%u %ux%u (stride=%uB h=%u 10bit=%d dec_order=1 zc=%d)",
@@ -476,6 +491,7 @@ static void a740_video_fill_slot_from_view(
     memset(out, 0, sizeof(*out));
     if (!view || !view->pRes || !view->pRes->base.pResource)
         return;
+    out->pRes            = view->pRes;
     out->pResource       = view->pRes->base.pResource;
     out->width           = view->pRes->base.Width;
     out->height          = view->pRes->base.Height;
@@ -483,6 +499,40 @@ static void a740_video_fill_slot_from_view(
     out->mipLevels       = view->pRes->base.MipLevels ? view->pRes->base.MipLevels : 1u;
     out->mipSlice        = view->mipSlice;
     out->firstArraySlice = view->firstArraySlice;
+}
+
+static uint32_t a740_video_pending_count(const A740VideoDecoder *dec) {
+    if (!dec) return 0u;
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < A740_VIDEO_PENDING_SLOTS; i++) {
+        if (dec->pending[i].tag != 0u)
+            cnt++;
+    }
+    return cnt;
+}
+
+static bool a740_video_slot_matches_res(
+    const A740PendingDpbSlot *slot, const A740D11Resource *res, UINT first_slice, UINT slice_count)
+{
+    if (!slot || slot->tag == 0u || !res || slot->pRes != res)
+        return false;
+    if (slice_count == 0u)
+        return true;
+    if (slice_count == 1u)
+        return slot->firstArraySlice == first_slice;
+    return slot->firstArraySlice >= first_slice &&
+           slot->firstArraySlice < (first_slice + slice_count);
+}
+
+static bool a740_video_has_pending_for_res(
+    const A740VideoDecoder *dec, const A740D11Resource *res, UINT first_slice, UINT slice_count)
+{
+    if (!dec || !res) return false;
+    for (uint32_t i = 0u; i < A740_VIDEO_PENDING_SLOTS; i++) {
+        if (a740_video_slot_matches_res(&dec->pending[i], res, first_slice, slice_count))
+            return true;
+    }
+    return false;
 }
 
 static void a740_video_pending_record_slot(
@@ -787,8 +837,8 @@ static HRESULT a740_video_zc_alloc_and_attach(
     if (!dev || !dec || !dev->base.pDev1 || !dev->base.pCtx1 || reqSize == 0u)
         return E_INVALIDARG;
 
-    uint32_t cnt = minCount + 3u;
-    if (cnt < 6u) cnt = 6u;
+    uint32_t cnt = minCount + 5u;
+    if (cnt < 8u) cnt = 8u;
     if (cnt > IRIS_ZC_MAX_BUFS) cnt = IRIS_ZC_MAX_BUFS;
     uint32_t alignedSize = (reqSize + 4095u) & ~4095u;
 
@@ -948,6 +998,12 @@ static HRESULT a740_video_zc_alloc_and_attach(
 
     /* Old slots are now unmapped from Iris SMMU & unpinned in Adreno740-KMD -> safe to free */
     if (oldCount > 0u) {
+        /* Mid-stream DRC dropped any stale pre-DRC frames in Iris FIFO; clear older pending tags */
+        for (uint32_t i = 0u; i < A740_VIDEO_PENDING_SLOTS; i++) {
+            if (dec->pending[i].tag != 0u && dec->pending[i].tag < dec->frameIdx) {
+                a740_video_pending_clear_slot(&dec->pending[i]);
+            }
+        }
         for (uint32_t i = 0; i < oldCount; i++) {
             if (oldSlots[i].dxvkBuf) {
                 DXVK_ReleaseVideoBuffer(oldSlots[i].dxvkBuf);
@@ -1066,6 +1122,73 @@ static HRESULT a740_video_zc_submit_gpu_copy(
     return hr;
 }
 
+/* Pull 1 completed frame from Iris zero-copy output FIFO (blocking or non-blocking).
+ * Returns: 1 = frame popped & GPU copy queued, 0 = none ready / NEED_BUFS handled, -1 = error. */
+static int a740_video_zc_drain_step(
+    A740D11Device *dev, A740VideoDecoder *dec, bool blocking)
+{
+    if (!dev || !dec || !dec->zcEnabled || dec->hDev == INVALID_HANDLE_VALUE || dec->sessionHandle == 0u)
+        return 0;
+
+    WIN_IRIS_DECODE_ZC_REQ pullReq = {};
+    pullReq.session_handle   = dec->sessionHandle;
+    pullReq.flags            = blocking ? 0u : IRIS_DECODE_FLAG_NONBLOCK;
+    pullReq.release_buf_mask = a740_video_zc_collect_releases(
+        dev, dec, (dec->zcBufCount > 0u && dec->zcHwQueued < 2u));
+
+    WIN_IRIS_DECODE_ZC_RESP resp = {};
+    DWORD retBytes = 0;
+    BOOL ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_DECODE_ZC,
+                              &pullReq, sizeof(pullReq),
+                              &resp, sizeof(resp),
+                              &retBytes, NULL);
+    if (!ok || retBytes < sizeof(resp))
+        return -1;
+
+    dec->zcHwQueued = resp.hw_queued_count;
+    if (resp.status == IRIS_DECODE_STATUS_NEED_BUFS) {
+        HRESULT hr = a740_video_zc_alloc_and_attach(dev, dec, resp.min_buf_count, resp.req_buf_size);
+        return SUCCEEDED(hr) ? 0 : -1;
+    }
+    if (resp.status < 0) {
+        A740_WARN("d3d11video: IOCTL_IRIS_DECODE_ZC drain error status=%d", resp.status);
+        return -1;
+    }
+    if (resp.status != IRIS_DECODE_STATUS_OK)
+        return 0;
+
+    HRESULT hr = a740_video_zc_submit_gpu_copy(dev, dec, &resp);
+    return SUCCEEDED(hr) ? 1 : -1;
+}
+
+static void a740_video_zc_drain_for_res(
+    A740D11Device *dev, A740VideoDecoder *dec,
+    const A740D11Resource *res, UINT first_slice, UINT slice_count)
+{
+    if (!dev || !dec || !dec->zcEnabled || dec->zcBufCount == 0u || !res)
+        return;
+
+    uint32_t emptyMisses = 0u;
+    for (uint32_t iter = 0u; iter < A740_VIDEO_PENDING_SLOTS; iter++) {
+        if (!a740_video_has_pending_for_res(dec, res, first_slice, slice_count))
+            break;
+        int got = a740_video_zc_drain_step(dev, dec, true);
+        if (got < 0)
+            break;
+        if (got == 0) {
+            if (++emptyMisses >= 2u)
+                break;
+        } else {
+            emptyMisses = 0u;
+        }
+    }
+    /* Non-blocking reap of any additional already-completed frames to keep GPU copies pipelined */
+    for (uint32_t pull = 0u; pull < 4u; pull++) {
+        if (a740_video_zc_drain_step(dev, dec, false) <= 0)
+            break;
+    }
+}
+
 static HRESULT a740_video_execute_frame_zc(
     A740D11Device *dev, A740VideoDecoder *dec, size_t normLen,
     const A740PendingDpbSlot *targetSlot)
@@ -1073,6 +1196,31 @@ static HRESULT a740_video_execute_frame_zc(
     size_t inTotal = sizeof(WIN_IRIS_DECODE_ZC_REQ) + normLen;
     if (!a740_video_ensure_cap(&dec->ioBuf, &dec->ioCap, inTotal))
         return E_OUTOFMEMORY;
+
+    /* Preserve strict slice write ordering: if an older in-flight async decode targets
+     * the exact same (pRes, slice), drain it before queueing a newer decode to that slice. */
+    if (dec->zcBufCount > 0u && targetSlot && targetSlot->pRes) {
+        if (a740_video_has_pending_for_res(dec, targetSlot->pRes, targetSlot->firstArraySlice, 1u)) {
+            a740_video_zc_drain_for_res(dev, dec, targetSlot->pRes, targetSlot->firstArraySlice, 1u);
+        }
+    }
+
+    uint64_t nextTag = dec->frameIdx + 1u;
+    if (nextTag == 0u) nextTag = 1u;
+    A740PendingDpbSlot *bucket = &dec->pending[nextTag & (A740_VIDEO_PENDING_SLOTS - 1u)];
+    if (dec->zcBufCount > 0u && bucket->tag != 0u && bucket->pRes) {
+        a740_video_zc_drain_for_res(dev, dec, bucket->pRes, bucket->firstArraySlice, 1u);
+    }
+
+    uint32_t inFlightBefore = a740_video_pending_count(dec);
+    /* Async pipelined submit: keep up to 3 frames in flight inside Iris v3 (strictly <
+     * MAX_INPUT_BUFS=4) when ZC ring is attached and has ample output headroom. */
+    bool useAsyncSubmit = (a740_video_async_zc_enabled() &&
+                           dec->zcBufCount >= 6u &&
+                           dec->codec != A740_IRIS_CODEC_VP9 &&
+                           targetSlot != NULL && targetSlot->pResource != NULL &&
+                           inFlightBefore < 3u &&
+                           dec->zcHwQueued >= 3u);
 
     uint64_t tag = ++dec->frameIdx;
     if (tag == 0u) tag = ++dec->frameIdx;
@@ -1084,7 +1232,7 @@ static HRESULT a740_video_execute_frame_zc(
     WIN_IRIS_DECODE_ZC_REQ *req = reinterpret_cast<WIN_IRIS_DECODE_ZC_REQ *>(dec->ioBuf);
     memset(req, 0, sizeof(*req));
     req->session_handle   = dec->sessionHandle;
-    req->flags            = 0u;
+    req->flags            = useAsyncSubmit ? IRIS_DECODE_FLAG_NONBLOCK : 0u;
     req->timestamp_us     = tag;
     req->in_bytes         = (uint32_t)normLen;
     req->release_buf_mask = relMask;
@@ -1136,35 +1284,11 @@ static HRESULT a740_video_execute_frame_zc(
 
     /* Non-blocking drain of any additional primed ready frames (64B IOCTL, zero CPU copy) */
     for (UINT pull = 0u; pull < 4u && resp.status == IRIS_DECODE_STATUS_OK && lastOutTag != tag; pull++) {
-        WIN_IRIS_DECODE_ZC_REQ pullReq = {};
-        pullReq.session_handle   = dec->sessionHandle;
-        pullReq.flags            = IRIS_DECODE_FLAG_NONBLOCK;
-        pullReq.release_buf_mask = a740_video_zc_collect_releases(dev, dec, false);
-        memset(&resp, 0, sizeof(resp));
-        retBytes = 0;
-        ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_DECODE_ZC,
-                             &pullReq, sizeof(pullReq),
-                             &resp, sizeof(resp),
-                             &retBytes, NULL);
-        if (!ok || retBytes < sizeof(resp))
-            break;
-        dec->zcHwQueued = resp.hw_queued_count;
-        if (resp.status == IRIS_DECODE_STATUS_NEED_BUFS) {
-            HRESULT hr = a740_video_zc_alloc_and_attach(dev, dec, resp.min_buf_count, resp.req_buf_size);
-            if (FAILED(hr))
-                return hr;
-            break;
-        }
-        if (resp.status < 0) {
-            A740_WARN("d3d11video: IOCTL_IRIS_DECODE_ZC pull error status=%d", resp.status);
+        int got = a740_video_zc_drain_step(dev, dec, false);
+        if (got < 0)
             return E_FAIL;
-        }
-        if (resp.status != IRIS_DECODE_STATUS_OK)
+        if (got == 0)
             break;
-        lastOutTag = resp.timestamp_us;
-        HRESULT hr = a740_video_zc_submit_gpu_copy(dev, dec, &resp);
-        if (FAILED(hr))
-            return hr;
     }
     return S_OK;
 }
@@ -1364,28 +1488,41 @@ extern "C" void a740_video_flush_av1_for_resource(
         return;
     for (UINT i = 0; i < dev->av1_decoder_count && i < ARRAY_SIZE(dev->av1_decoders); i++) {
         A740VideoDecoder *dec = static_cast<A740VideoDecoder *>(dev->av1_decoders[i]);
-        if (!dec || !dec->av1Deferred.valid || dec->av1Deferred.pRes != res)
+        if (!dec)
             continue;
         if (slice_count == 0xFFFFFFFFu) {
-            /* Resource being destroyed: drop deferred reference cleanly */
-            a740_av1_saved_release_ref(&dec->av1Deferred);
+            /* Resource being destroyed: drop deferred & pending async references cleanly */
+            if (dec->av1Deferred.valid && dec->av1Deferred.pRes == res) {
+                a740_av1_saved_release_ref(&dec->av1Deferred);
+            }
+            for (uint32_t j = 0u; j < A740_VIDEO_PENDING_SLOTS; j++) {
+                if (dec->pending[j].tag != 0u && dec->pending[j].pRes == res) {
+                    a740_video_pending_clear_slot(&dec->pending[j]);
+                }
+            }
             continue;
         }
-        bool match = false;
-        if (slice_count == 1u) {
-            match = (dec->av1Deferred.target.firstArraySlice == first_slice);
-        } else if (slice_count == 0u) {
-            match = (dec->av1Deferred.origShowFrame != 0u);
-        } else {
-            UINT s = dec->av1Deferred.target.firstArraySlice;
-            match = (dec->av1Deferred.origShowFrame != 0u &&
-                     s >= first_slice && s < (first_slice + slice_count));
+        if (dec->av1Deferred.valid && dec->av1Deferred.pRes == res) {
+            bool match = false;
+            if (slice_count == 1u) {
+                match = (dec->av1Deferred.target.firstArraySlice == first_slice);
+            } else if (slice_count == 0u) {
+                match = (dec->av1Deferred.origShowFrame != 0u);
+            } else {
+                UINT s = dec->av1Deferred.target.firstArraySlice;
+                match = (dec->av1Deferred.origShowFrame != 0u &&
+                         s >= first_slice && s < (first_slice + slice_count));
+            }
+            if (match) {
+                dec->av1EarlyFlushCount++;
+                /* Emit refresh_frame_flags = 0x00 on early flush so Iris's 8 DPB slots
+                 * stay 1:1 aligned with host; av1Early replays exact flags if needed. */
+                (void)a740_video_flush_av1_deferred(dev, dec, 0, true, "early");
+            }
         }
-        if (match) {
-            dec->av1EarlyFlushCount++;
-            /* Emit refresh_frame_flags = 0x00 on early flush so Iris's 8 DPB slots
-             * stay 1:1 aligned with host; av1Early replays exact flags if needed. */
-            (void)a740_video_flush_av1_deferred(dev, dec, 0, true, "early");
+        if (dec->zcEnabled && dec->zcBufCount > 0u &&
+            a740_video_has_pending_for_res(dec, res, first_slice, slice_count)) {
+            a740_video_zc_drain_for_res(dev, dec, res, first_slice, slice_count);
         }
     }
 }
