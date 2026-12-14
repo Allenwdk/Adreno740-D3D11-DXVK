@@ -593,6 +593,93 @@ VOID APIENTRY a740_create_resource(
     resource->base.IsPresentable = is_primary ? TRUE : FALSE;
     resource->base.IsShared      = is_shared ? TRUE : FALSE;
 
+    /* Zero-copy Turnip Vulkan WSI Present-Only Shell: wrap the app's own Turnip
+     * scanout BO directly into a WDDM KMD allocation with ZERO DXVK device,
+     * ZERO second Turnip BO, and ZERO CopyResource indirection. */
+    if (device->wsi_shell_mode) {
+        if (pArgs->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+            !(is_primary || bind_present) || !device->wsi_shell) {
+            A740_ERR("CreateResource(WSI shell): unexpected resource dim=%u bind=0x%x prim=%d",
+                     (unsigned)pArgs->ResourceDimension, (unsigned)pArgs->BindFlags, is_primary ? 1 : 0);
+            tritonSetError(&device->base, E_NOTIMPL);
+            return;
+        }
+        uint32_t slot = 0u, gem_bo = 0u;
+        if (!a740_d11_wsi_shell_pop_bo(device->wsi_shell,
+                                       resource->base.Width, resource->base.Height,
+                                       &slot, &gem_bo)) {
+            A740_ERR("CreateResource(WSI shell): BO pop failed (%ux%u cursor=%u count=%u)",
+                     resource->base.Width, resource->base.Height,
+                     device->wsi_shell->alloc_cursor, device->wsi_shell->bo_count);
+            tritonSetError(&device->base, E_OUTOFMEMORY);
+            return;
+        }
+
+        struct topazgpu_alloc ta;
+        if (!a740_d11_pack_alloc(
+                &ta, resource->base.Width, resource->base.Height,
+                device->wsi_shell->pitch, (uint32_t)resource->base.Format,
+                gem_bo, device->wsi_shell->bo_offset, (uint64_t)device->wsi_shell->size,
+                0u, 0u, 1u, 1u, 1u,
+                is_primary, is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u,
+                false)) {
+            A740_ERR("CreateResource(WSI shell): topazgpu_alloc pack failed (%ux%u pitch=%u sz=%u bo=%u)",
+                     resource->base.Width, resource->base.Height,
+                     device->wsi_shell->pitch, device->wsi_shell->size, gem_bo);
+            tritonSetError(&device->base, E_OUTOFMEMORY);
+            return;
+        }
+        if (is_primary) {
+            ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
+            ta.reserved[3] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+            a740_d11_pack_primary_rotation(
+                &ta, (uint32_t)pArgs->pPrimaryDesc->ModeDesc.Rotation,
+                (pArgs->pPrimaryDesc->Flags & 0x2u /* DXGI_DDI_PRIMARY_NONPREROTATED */) != 0u);
+        }
+        if (bind_present && !is_primary)
+            ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
+
+        D3DDDI_ALLOCATIONINFO2 ai = {0};
+        ai.pPrivateDriverData    = &ta;
+        ai.PrivateDriverDataSize = sizeof(ta);
+        ai.Flags.Primary         = is_primary ? 1u : 0u;
+        if (is_primary)
+            ai.VidPnSourceId     = pArgs->pPrimaryDesc->VidPnSourceId;
+
+        D3DDDICB_ALLOCATE allocate = {0};
+        allocate.hResource        = hRTResource.handle;
+        allocate.NumAllocations   = 1;
+        allocate.pAllocationInfo2 = &ai;
+
+        HRESULT whr = device->base.KTCallbacks.pfnAllocateCb(device->base.hRTDevice.handle, &allocate);
+        if (FAILED(whr) || ai.hAllocation == 0) {
+            A740_ERR("CreateResource(WSI shell): pfnAllocateCb failed hr=0x%08lx bo=%u slot=%u",
+                     (unsigned long)whr, gem_bo, slot);
+            tritonSetError(&device->base, FAILED(whr) ? whr : E_OUTOFMEMORY);
+            return;
+        }
+
+        resource->base.hKMAllocation = ai.hAllocation;
+        resource->base.hKMResource   = allocate.hKMResource;
+        resource->gem_bo             = gem_bo;
+        resource->wsi_slot           = slot;
+        resource->owns_km_alloc      = TRUE;
+        resource->is_optimal_shared  = FALSE;
+
+        whr = a740_make_resident(device, ai.hAllocation);
+        if (FAILED(whr)) {
+            a740_destroy_resource(hDevice, hResource);
+            tritonSetError(&device->base, whr);
+            return;
+        }
+        resource->is_resident = (device->base.hPagingQueue != 0) ? TRUE : FALSE;
+        A740_INFO("CreateResource(WSI zero-copy): slot=%u %ux%u fmt=%u bo=%u alloc=0x%x pitch=%u",
+                  slot, resource->base.Width, resource->base.Height,
+                  (unsigned)resource->base.Format, gem_bo, (unsigned)ai.hAllocation,
+                  device->wsi_shell->pitch);
+        return;
+    }
+
     D3D11_USAGE usage = D3D11_USAGE_DEFAULT;
     UINT cpu_access = 0, bind = 0, misc = 0;
     tritonTranslateUsage(pArgs, &usage, &cpu_access, &bind, &misc);
@@ -604,6 +691,12 @@ VOID APIENTRY a740_create_resource(
     }
 
     D3D11_SUBRESOURCE_DATA *init_data = tritonBuildInitData(pArgs);
+    if (pArgs->pInitialDataUP != NULL && init_data == NULL) {
+        A740_ERR("CreateResource: failed to build initial subresource data (%ux%u)",
+                 resource->base.Width, resource->base.Height);
+        tritonSetError(&device->base, E_OUTOFMEMORY);
+        return;
+    }
     HRESULT hr = E_FAIL;
 
     /* Zero-copy WDDM KMD shared / primary / presentable 2D textures */
@@ -698,6 +791,11 @@ VOID APIENTRY a740_create_resource(
              * which are unused for single-plane RGB primaries. */
             ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
             ta.reserved[3] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+        }
+        if (is_primary) {
+            a740_d11_pack_primary_rotation(
+                &ta, (uint32_t)pArgs->pPrimaryDesc->ModeDesc.Rotation,
+                (pArgs->pPrimaryDesc->Flags & 0x2u /* DXGI_DDI_PRIMARY_NONPREROTATED */) != 0u);
         }
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
@@ -1018,7 +1116,19 @@ VOID APIENTRY a740_open_resource(
     }
 
     if (hAlloc != 0) {
-        if (SUCCEEDED(a740_make_resident(device, hAlloc)) && device->base.hPagingQueue != 0)
+        hr = a740_make_resident(device, hAlloc);
+        if (FAILED(hr)) {
+            A740_ERR("OpenResource: MakeResident failed alloc=0x%x bo=%u hr=0x%08lx",
+                     (unsigned)hAlloc, a->bo, (unsigned long)hr);
+            ID3D11Texture2D_Release(tex);
+            device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
+            device->vk_FreeMemory(device->vk_dev, resource->vk_memory, NULL);
+            resource->vk_image = VK_NULL_HANDLE;
+            resource->vk_memory = VK_NULL_HANDLE;
+            tritonSetError(&device->base, hr);
+            return;
+        }
+        if (device->base.hPagingQueue != 0)
             resource->is_resident = TRUE;
     }
 
@@ -1085,6 +1195,13 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
     if (!device || !resource)
         return;
 
+    if (device->av1_decoder_count > 0u)
+        a740_video_flush_av1_for_resource(device, resource, 0u, 0xFFFFFFFFu);
+
+    /* Evict any cached DXGI blit views referencing this physical DXVK resource and
+     * retire stale primary allocation tracking BEFORE releasing pResource. */
+    a740_dxgi_evict_resource_cache(device, resource->base.pResource, resource->base.hKMAllocation);
+
     bool has_external_vk = (resource->vk_image != VK_NULL_HANDLE || resource->vk_memory != VK_NULL_HANDLE);
 
     if (resource->base.pResource) {
@@ -1144,6 +1261,29 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
             SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
             (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
             (void)a740_sync_gpu_done(device);
+        } else if (!deferred && device->retire_lock_init &&
+                   device->base.pDev1 &&
+                   FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            /* Device is already lost: defer external VkImage/VkDeviceMemory release
+             * to DestroyDevice (after ClearState/Flush) so an unwinding DXVK CS thread
+             * never touches freed Vulkan objects. */
+            A740D11RetiredVk *item = (A740D11RetiredVk *)malloc(sizeof(*item));
+            if (item) {
+                item->next        = NULL;
+                item->vk_image    = resource->vk_image;
+                item->vk_memory   = resource->vk_memory;
+                item->fence_value = 0ULL;
+                resource->vk_image  = VK_NULL_HANDLE;
+                resource->vk_memory = VK_NULL_HANDLE;
+                EnterCriticalSection(&device->retire_lock);
+                if (device->retired_tail)
+                    device->retired_tail->next = item;
+                else
+                    device->retired_head = item;
+                device->retired_tail = item;
+                device->retired_count++;
+                LeaveCriticalSection(&device->retire_lock);
+            }
         }
     }
     if (resource->vk_image != VK_NULL_HANDLE && device->vk_DestroyImage) {

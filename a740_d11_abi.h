@@ -49,6 +49,14 @@ extern "C" {
  * on an optimal shared texture (consumer must match so Turnip UBWC eligibility agrees). */
 #define A740_D11_ALLOC_OPT_STORAGE_BIT (1u << 24)
 
+/* Primary display-mode rotation (D3DDDI_ROTATION 1..4) in topazgpu_alloc::flags[10:8]
+ * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11 (ABI-compatible with 64-byte struct). */
+#ifndef TOPAZGPU_ALLOC_ROT_SHIFT
+#define TOPAZGPU_ALLOC_ROT_SHIFT     8u
+#define TOPAZGPU_ALLOC_ROT_MASK      (7u << TOPAZGPU_ALLOC_ROT_SHIFT)
+#define TOPAZGPU_ALLOC_NONPREROT     (1u << 11)
+#endif
+
 /* Portable DXGI_FORMAT numeric constants matching dxgiformat.h */
 #define A740_DXGI_FORMAT_UNKNOWN                  0u
 #define A740_DXGI_FORMAT_R32G32B32A32_TYPELESS    1u
@@ -489,6 +497,17 @@ static inline bool a740_d11_pack_alloc(
     return true;
 }
 
+static inline void a740_d11_pack_primary_rotation(
+    struct topazgpu_alloc *out, uint32_t rotation, bool non_prerotated) {
+    if (!out)
+        return;
+    out->flags &= ~(TOPAZGPU_ALLOC_ROT_MASK | TOPAZGPU_ALLOC_NONPREROT);
+    if (rotation >= 1u && rotation <= 4u)
+        out->flags |= (rotation << TOPAZGPU_ALLOC_ROT_SHIFT);
+    if (non_prerotated)
+        out->flags |= TOPAZGPU_ALLOC_NONPREROT;
+}
+
 static inline uint32_t a740_d11_augment_format_support(uint32_t dxgi_fmt, uint32_t base_support) {
     switch (dxgi_fmt) {
         case A740_DXGI_FORMAT_NV12:
@@ -603,6 +622,21 @@ static inline bool a740_d11_video_profile_to_codec(
     return false;
 }
 
+/* Return a dense DXVA enumeration even for devices with missing codecs. */
+static inline uint32_t a740_video_profiles(uint32_t mask, uint32_t index, const A740Guid16 **profile) {
+    uint32_t count = 0;
+    if (profile) *profile = NULL;
+    for (uint32_t i = 0; i < A740_VIDEO_PROFILE_COUNT; ++i) {
+        const A740Guid16 *guid = a740_d11_video_profile_at(i);
+        uint32_t codec;
+        if (a740_d11_video_profile_to_codec(guid, &codec, NULL) && (mask & (1u << codec))) {
+            if (profile && count == index) *profile = guid;
+            ++count;
+        }
+    }
+    return count;
+}
+
 static inline bool a740_d11_video_format_supported(const void *guid16, uint32_t dxgi_fmt) {
     bool allow10 = false;
     if (!a740_d11_video_profile_to_codec(guid16, NULL, &allow10))
@@ -649,6 +683,64 @@ static inline size_t a740_d11_pack_planar_yuv(
     }
     if (out_row_pitch) *out_row_pitch = row_bytes;
     return need;
+}
+
+/* =========================================================================
+ * Turnip Vulkan WSI Zero-Copy Present-Only Shell Contract
+ *
+ * Allows vulkan_freedreno.dll to attach a Win11 DXGI FLIP_DISCARD swapchain
+ * directly to its own Turnip-allocated scanout BOs without spinning up a
+ * persistent DXVK device / second Turnip ASID, without extra shared_tex RAM,
+ * and without per-frame CopyResource blits.
+ * ========================================================================= */
+#define A740_WSI_SHELL_MAGIC       0xA7405753u  /* 'A740WS' */
+#define A740_WSI_SHELL_VERSION     1u
+#define A740_WSI_SHELL_MAX_BUFFERS 16u
+
+typedef struct A740WsiShellHook {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t size;
+    uint32_t bo_offset;
+    uint32_t bo_count;
+    uint32_t alloc_cursor;
+    volatile int32_t current_slot;
+    uint32_t gem_bo[A740_WSI_SHELL_MAX_BUFFERS];
+} A740WsiShellHook;
+
+static inline bool a740_d11_wsi_shell_valid(const A740WsiShellHook *h) {
+    return h != NULL &&
+           h->magic == A740_WSI_SHELL_MAGIC &&
+           h->version == A740_WSI_SHELL_VERSION &&
+           h->struct_size >= (uint32_t)sizeof(A740WsiShellHook) &&
+           h->bo_count >= 2u &&
+           h->bo_count <= A740_WSI_SHELL_MAX_BUFFERS &&
+           h->width > 0u && h->height > 0u &&
+           h->pitch > 0u && h->size > 0u;
+}
+
+static inline bool a740_d11_wsi_shell_pop_bo(
+    A740WsiShellHook *h, uint32_t req_w, uint32_t req_h,
+    uint32_t *out_slot, uint32_t *out_bo)
+{
+    if (!a740_d11_wsi_shell_valid(h) || !out_slot || !out_bo)
+        return false;
+    if (req_w != h->width || req_h != h->height)
+        return false;
+    uint32_t slot = h->alloc_cursor;
+    if (slot >= h->bo_count || slot >= A740_WSI_SHELL_MAX_BUFFERS)
+        return false;
+    uint32_t bo = h->gem_bo[slot];
+    if (bo == 0u)
+        return false;
+    h->alloc_cursor = slot + 1u;
+    *out_slot = slot;
+    *out_bo = bo;
+    return true;
 }
 
 #ifdef __cplusplus

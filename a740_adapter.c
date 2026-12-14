@@ -99,6 +99,39 @@ void triton_log_raw(const char *line) {
     a740_d11_log_raw(line);
 }
 
+static volatile LONG g_wsi_shell_tls_state = 0; /* 0=uninit, 1=initing, 2=ready */
+static DWORD         g_wsi_shell_tls_slot  = TLS_OUT_OF_INDEXES;
+
+static DWORD a740_ensure_wsi_shell_tls(void) {
+    LONG st = InterlockedCompareExchange(&g_wsi_shell_tls_state, 0, 0);
+    if (st == 2)
+        return g_wsi_shell_tls_slot;
+    if (InterlockedCompareExchange(&g_wsi_shell_tls_state, 1, 0) == 0) {
+        g_wsi_shell_tls_slot = TlsAlloc();
+        InterlockedExchange(&g_wsi_shell_tls_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_wsi_shell_tls_state, 2, 2) != 2)
+            SwitchToThread();
+    }
+    return g_wsi_shell_tls_slot;
+}
+
+__attribute__((visibility("default"))) void __cdecl
+A740D11SetWsiShell(A740WsiShellHook *hook) {
+    DWORD slot = a740_ensure_wsi_shell_tls();
+    if (slot != TLS_OUT_OF_INDEXES)
+        TlsSetValue(slot, hook);
+}
+
+A740WsiShellHook *a740_get_tls_wsi_shell(void) {
+    if (InterlockedCompareExchange(&g_wsi_shell_tls_state, 0, 0) != 2)
+        return NULL;
+    DWORD slot = g_wsi_shell_tls_slot;
+    if (slot == TLS_OUT_OF_INDEXES)
+        return NULL;
+    return (A740WsiShellHook *)TlsGetValue(slot);
+}
+
 static HRESULT APIENTRY a740_close_adapter(D3D10DDI_HADAPTER hAdapter) {
     free(hAdapter.pDrvPrivate);
     return S_OK;
@@ -108,6 +141,20 @@ __attribute__((visibility("default"))) HRESULT APIENTRY
 OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pArgs) {
     if (!pArgs || !pArgs->pAdapterCallbacks || !pArgs->pAdapterFuncs_2)
         return E_INVALIDARG;
+
+    /* Pin this UMD DLL for process lifetime (matching vulkan_freedreno.dll):
+     * adreno740_d3d11umd statically links DXVK + libstdc++ + libwinpthread and
+     * allocates process-scoped TLS/CS state. Letting d3d11.dll unload and reload
+     * the module across display mode changes or DEVICE_REMOVED cycles tears down
+     * static C++/winpthreads state while WinUI/DWM threads are still alive
+     * (causing 0xc0000374 / 0xc0000005 in ntdll/ucrtbase) and adds reload latency. */
+    static volatile LONG s_self_pinned = 0;
+    if (InterlockedCompareExchange(&s_self_pinned, 1, 0) == 0) {
+        HMODULE self_mod = NULL;
+        (void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                 (LPCSTR)OpenAdapter10_2, &self_mod);
+    }
 
     /* Initialize DXVK shader cache environment eagerly before any device creation. */
     a740_ensure_shader_cache_env();

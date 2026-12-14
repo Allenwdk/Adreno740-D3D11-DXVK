@@ -12,10 +12,9 @@ Surgical patches applied to anonymix007/dxvk (branch: umd) for Adreno 740 WDDM D
      - Keep imageInfo.shared = true and imageInfo.layout = VK_IMAGE_LAYOUT_GENERAL while
        setting sharing.mode = None (skipping duplicate ExportImageInfo / DxvkKeyedMutex)
      - Skip redundant CheckImageSupport throw for already-created external VkImages
-  3. Default dxvk.tilerMode (preferRenderPassOps / GpRenderPassSecondaryCmd) to false on
-     Mesa Turnip while preserving preferCachedMemory = true and DXVK_CONFIG override,
-     avoiding secondary-command-buffer renderArea trimming & hoisted clear glitches on
-     Direct2D/WinUI partial-rect virtual surface atlases.
+  3. Preserve upstream DXVK dxvk.tilerMode = true (preferRenderPassOps / GpRenderPassSecondaryCmd)
+     on Mesa Turnip (verified glitch-free on Mesa 27.0 Turnip across WinUI 3 / Direct2D / Settings /
+     Start Menu / Quick Settings / Edge with substantial frame-rate gains on Adreno 740).
   4. Fix upstream dxbc-spirv eMinF10 handling in SignatureEntry::getScalarType() and
      ir_utils/ir_disasm: normalize eMinF10 (min2_8f, used by Windows Direct2D d2d1.dll
      ISG1/OSG1 signatures) to eF32 alongside eMinF16 so LowerMin16Pass never emits
@@ -137,27 +136,9 @@ def main() -> None:
         "d3d11_texture.cpp: keep shared external images in GENERAL and skip redundant support throw",
     )
 
-    # 3. Disable GpRenderPassSecondaryCmd (preferRenderPassOps) by default on Turnip while
-    #    preserving preferCachedMemory for UMA and allowing DXVK_CONFIG="dxvk.tilerMode = True".
-    replace_once(
-        root / "src/dxvk/dxvk_device.cpp",
-        "    bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP)\n"
-        "                  || m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)\n",
-        "    bool isTurnip = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP);\n"
-        "    bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)\n",
-        "dxvk_device.cpp: default tilerMode off on Turnip for D2D/WinUI render-pass stability",
-    )
-
-    replace_once(
-        root / "src/dxvk/dxvk_device.cpp",
-        "    applyTristate(tilerMode, m_options.tilerMode);\n"
-        "    hints.preferRenderPassOps = tilerMode;\n"
-        "    hints.preferCachedMemory = tilerMode;\n",
-        "    applyTristate(tilerMode, m_options.tilerMode);\n"
-        "    hints.preferRenderPassOps = tilerMode;\n"
-        "    hints.preferCachedMemory = tilerMode || isTurnip;\n",
-        "dxvk_device.cpp: keep preferCachedMemory enabled on Turnip UMA",
-    )
+    # 3. Upstream DXVK enables tilerMode (preferRenderPassOps + preferCachedMemory) on
+    #    VK_DRIVER_ID_MESA_TURNIP by default while preserving DXVK_CONFIG="dxvk.tilerMode = False".
+    #    Verified clean on Mesa 27.0 Turnip across WinUI 3 / Direct2D / DWM / Edge; no override needed.
 
     # 4. Normalize eMinF10 alongside eMinF16 in dxbc-spirv signature & IR utilities so
     #    Direct2D min2_8f stage I/O never lowers to illegal 16-bit Input/Output variables
@@ -1441,13 +1422,28 @@ def main() -> None:
         "    VkDeviceSize maxUnusedMemory = pool.maxChunkSize;\n"
         "\n"
         "    if (&pool == &type.mappedPool)\n"
-        "      maxUnusedMemory *= 4u;\n",
+        "      maxUnusedMemory *= 4u;\n"
+        "\n"
+        "    // Factor current memory allocation into the decision to free chunks\n"
+        "    VkDeviceSize heapBudget = type.heap->memoryBudget;\n"
+        "    VkDeviceSize heapAllocated = getMemoryStats(type.heap->index).memoryAllocated;\n",
         "    bool isUma = m_device->isUnifiedMemoryArchitecture();\n"
         "    VkDeviceSize maxUnusedMemory = pool.maxChunkSize;\n"
         "\n"
         "    if (!isUma && &pool == &type.mappedPool)\n"
-        "      maxUnusedMemory *= 4u;\n",
-        "dxvk_memory.cpp: keep 1 working empty chunk while active on UMA (freed after 5s idle) to avoid per-frame alloc thrashing",
+        "      maxUnusedMemory *= 4u;\n"
+        "\n"
+        "    // Factor current memory allocation into the decision to free chunks\n"
+        "    VkDeviceSize heapBudget = type.heap->memoryBudget;\n"
+        "    VkDeviceSize heapAllocated = getMemoryStats(type.heap->index).memoryAllocated;\n"
+        "\n"
+        "    if (isUma && m_device->features().extMemoryBudget && heapBudget > 0u &&\n"
+        "        heapAllocated >= heapBudget) {\n"
+        "      // Only drop idle chunk retention when actually at/over VK_EXT_memory_budget\n"
+        "      // (matching upstream DXVK over-budget semantics without premature thrashing).\n"
+        "      maxUnusedMemory = 0u;\n"
+        "    }\n",
+        "dxvk_memory.cpp: keep 1 working empty chunk within VK_EXT_memory_budget and drop to 0 only when over budget",
     )
 
     replace_once(
@@ -1524,6 +1520,60 @@ def main() -> None:
         "    return std::max(size, DxvkMemoryPool::MinChunkSize);\n"
         "  }\n",
         "dxvk_memory.cpp: cap UMA maxChunkSize to 32 MiB device / 16 MiB mapped",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "  void DxvkMemoryAllocator::performTimedTasksLocked(high_resolution_clock::time_point currentTime) {\n"
+        "    // Re-query current memory budgets\n"
+        "    updateMemoryHeapBudgets();\n"
+        "\n"
+        "    // Periodically free unused memory chunks and update\n"
+        "    // memory allocation statistics for the adapter.\n"
+        "    for (uint32_t i = 0; i < m_memHeapCount; i++)\n"
+        "      freeEmptyChunksInHeap(m_memHeaps[i], 0, currentTime);\n"
+        "\n"
+        "    // Periodically clean up unused cached allocations\n"
+        "    for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "      if (m_memTypes[i].sharedCache)\n"
+        "        m_memTypes[i].sharedCache->cleanupUnusedFromLockedAllocator(currentTime);\n"
+        "    }\n",
+        "  void DxvkMemoryAllocator::performTimedTasksLocked(high_resolution_clock::time_point currentTime) {\n"
+        "    // Re-query current memory budgets\n"
+        "    updateMemoryHeapBudgets();\n"
+        "\n"
+        "    bool umaOverBudget = false;\n"
+        "    if (m_device->isUnifiedMemoryArchitecture() && m_device->features().extMemoryBudget) {\n"
+        "      for (uint32_t i = 0; i < m_memHeapCount; i++) {\n"
+        "        VkDeviceSize hb = m_memHeaps[i].memoryBudget;\n"
+        "        if (hb > 0u && getMemoryStats(i).memoryAllocated >= hb) {\n"
+        "          umaOverBudget = true;\n"
+        "          break;\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    // Only flush cached suballocations early when actually over VK_EXT_memory_budget.\n"
+        "    if (umaOverBudget) {\n"
+        "      for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "        if (m_memTypes[i].sharedCache)\n"
+        "          m_memTypes[i].sharedCache->cleanupAllFromLockedAllocator();\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    // Periodically free unused memory chunks and update\n"
+        "    // memory allocation statistics for the adapter.\n"
+        "    for (uint32_t i = 0; i < m_memHeapCount; i++)\n"
+        "      freeEmptyChunksInHeap(m_memHeaps[i], 0, currentTime);\n"
+        "\n"
+        "    // Periodically clean up unused cached allocations\n"
+        "    if (!umaOverBudget) {\n"
+        "      for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "        if (m_memTypes[i].sharedCache)\n"
+        "          m_memTypes[i].sharedCache->cleanupUnusedFromLockedAllocator(currentTime);\n"
+        "      }\n"
+        "    }\n",
+        "dxvk_memory.cpp: flush sharedCache before freeing empty chunks only when over VK_EXT_memory_budget",
     )
 
     replace_once(
@@ -1610,22 +1660,22 @@ def main() -> None:
         "      }\n",
         "  void DxvkSubmissionQueue::submitCmdLists() {\n"
         "    env::setThreadName(\"dxvk-submit\");\n"
+        "    const bool isUma = m_device->isUnifiedMemoryArchitecture();\n"
         "    bool trimmedIdle = false;\n"
         "\n"
         "    while (!m_stopped.load()) {\n"
         "      DxvkSubmitEntry entry;\n"
-        "      bool needIdleTrim = !trimmedIdle\n"
-        "        && m_device->isUnifiedMemoryArchitecture()\n"
-        "        && m_device->m_objects.memoryManager().hasIdleCleanupPending();\n"
         "\n"
         "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
         "\n"
-        "        if (needIdleTrim && m_submitQueue.empty() && !m_stopped.load()) {\n"
+        "        if (isUma && !trimmedIdle && m_submitQueue.empty() && !m_stopped.load()) {\n"
         "          if (!m_appendCond.wait_for(lock, std::chrono::seconds(5), [this] {\n"
         "            return m_stopped.load() || !m_submitQueue.empty();\n"
         "          })) {\n"
         "            lock.unlock();\n"
-        "            m_device->m_objects.memoryManager().trim();\n"
+        "            auto& mm = m_device->m_objects.memoryManager();\n"
+        "            if (mm.hasIdleCleanupPending())\n"
+        "              mm.trim();\n"
         "            trimmedIdle = true;\n"
         "            continue;\n"
         "          }\n"
@@ -1641,7 +1691,27 @@ def main() -> None:
         "        entry = std::move(m_submitQueue.front());\n"
         "        trimmedIdle = false;\n"
         "      }\n",
-        "dxvk_queue.cpp: add zero-polling one-shot 5s idle trim for UMA processes",
+        "dxvk_queue.cpp: add zero-polling one-shot 5s idle trim off the active submission hot path",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_initializer.h",
+        "    // Maximum amount of staging memory to allocate before flushing\n"
+        "    constexpr static size_t MaxMemoryPerSubmission = (env::is32BitHostPlatform() ? 12u : 48u) << 20;\n"
+        "\n"
+        "    // Maximum amount of memory in flight. If there are pending uploads while\n"
+        "    // this limit is exceeded, further initialization will be stalled.\n"
+        "    constexpr static size_t MaxMemoryInFlight = 4u * MaxMemoryPerSubmission;\n",
+        "    // Maximum amount of staging memory to allocate before flushing.\n"
+        "    // On 3K (3048x2032) displays a single RGBA8 surface is 23.63 MiB; keeping\n"
+        "    // 32-bit x86 at 12 MiB forced mid-frame stalls on every 3K texture upload.\n"
+        "    // Raise x86 to 28 MiB / 64 MiB in-flight (safe for 32-bit VA space).\n"
+        "    constexpr static size_t MaxMemoryPerSubmission = (env::is32BitHostPlatform() ? 28u : 48u) << 20;\n"
+        "\n"
+        "    // Maximum amount of memory in flight. If there are pending uploads while\n"
+        "    // this limit is exceeded, further initialization will be stalled.\n"
+        "    constexpr static size_t MaxMemoryInFlight = (env::is32BitHostPlatform() ? 64u : 192u) << 20;\n",
+        "d3d11_initializer.h: avoid x86 12 MiB 3K texture upload cliff (28 MiB submit / 64 MiB in-flight)",
     )
 
     replace_once(

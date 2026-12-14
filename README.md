@@ -3,7 +3,9 @@
 > [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-Pure-DXVK WDDM Direct3D 11 User-Mode Display Driver bridge (`adreno740_d3d11umd.dll` ARM64X hybrid + `adreno740_d3d11umd_x86.dll` x86 WOW64) and Qualcomm Iris VPU D3D11VA hardware video decode/encode bridge for Qualcomm Adreno 740 (SM8550) on Windows 11 ARM64.
+Pure-DXVK WDDM Direct3D 11 User-Mode Display Driver bridge (`adreno740_d3d11umd.dll` ARM64X hybrid + `adreno740_d3d11umd_x86.dll` x86 WOW64) and Qualcomm Iris VPU D3D11VA hardware video decode/encode bridge for Qualcomm Adreno 732 (SM7675) and Adreno 740 (SM8550) on Windows 11 ARM64.
+
+On Xiaomi Pad 7, use the SM7675 Iris driver and matching Adreno 732 KMD and Mesa ICD. The video DDI queries `IOCTL_IRIS_GET_INFO` and uses the reported codec mask for profiles, formats, configurations, capability queries and decoder creation. It retries after a transient power transition. The Pad 7 exposes H.264, HEVC and VP9 decoding. The AV1 opt-in remains available on hardware that reports AV1. Both builds retain the shared driver filenames.
 
 ## Architecture & Current Implementation
 
