@@ -620,38 +620,14 @@ static bool a740_query_dpu_ubwc_ready(A740D11Device *device) {
 
 static bool a740_query_bo_ubwc_meta(
     A740D11Device *device, uint32_t gem_bo,
-    uint32_t *out_pix_off, uint32_t *out_pix_pitch,
-    uint32_t *out_flag_pitch, uint32_t *out_total_bytes)
+    const D3D11_TEXTURE2D_DESC1 *desc, uint64_t size, uint32_t *pitch)
 {
     if (!device || gem_bo == 0u || !device->base.pAdapter || !device->base.pAdapter->hRTAdapter.handle ||
         !device->base.KTCallbacks.pfnEscapeCb)
         return false;
-    struct {
-        uint64_t modifier;
-        uint32_t magic, version, width, height;
-        uint32_t pixel_offset, pixel_pitch, flag_pitch, total_bytes;
-        uint32_t flags, reserved;
-    } meta;
-    struct {
-        uint32_t handle;
-        uint32_t info;
-        uint64_t value;
-        uint32_t len;
-        uint32_t pad;
-    } req;
-    memset(&meta, 0, sizeof(meta));
-    memset(&req, 0, sizeof(req));
-    req.handle = gem_bo;
-    req.info   = 0x07u; /* MSM_INFO_GET_METADATA */
-    req.value  = (uint64_t)(uintptr_t)&meta;
-    req.len    = (uint32_t)sizeof(meta);
-
+    A740_UBWC_BO_META_WIRE meta;
     struct topazgpu_escape esc;
-    memset(&esc, 0, sizeof(esc));
-    esc.magic = TOPAZGPU_ESC_MAGIC;
-    esc.nr    = 0x40u + 0x02u; /* DRM_COMMAND_BASE + DRM_MSM_GEM_INFO */
-    esc.size  = (uint32_t)sizeof(req);
-    memcpy(esc.data, &req, sizeof(req));
+    a740_d11_ubwc_query(&esc, gem_bo, &meta);
     D3DDDICB_ESCAPE cb;
     memset(&cb, 0, sizeof(cb));
     cb.hDevice               = device->base.hRTDevice.handle;
@@ -659,21 +635,8 @@ static bool a740_query_bo_ubwc_meta(
     cb.PrivateDriverDataSize = sizeof(esc);
     if (FAILED(device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb)))
         return false;
-    if (esc.ret != 0)
-        return false;
-    memcpy(&req, esc.data, sizeof(req));
-    if (req.len < sizeof(meta))
-        return false;
-    if (meta.modifier != 0x0500000000000001ULL ||
-        meta.magic != 0x34574255u || meta.version != 1u ||
-        (meta.flags & 0x1u) == 0u ||
-        meta.pixel_pitch == 0u || meta.flag_pitch == 0u || meta.total_bytes == 0u)
-        return false;
-    if (out_pix_off)     *out_pix_off     = meta.pixel_offset;
-    if (out_pix_pitch)   *out_pix_pitch   = meta.pixel_pitch;
-    if (out_flag_pitch)  *out_flag_pitch  = meta.flag_pitch;
-    if (out_total_bytes) *out_total_bytes = meta.total_bytes;
-    return true;
+    return a740_d11_ubwc_result(&esc, &meta, desc->Width, desc->Height,
+                                (uint32_t)desc->Format, size, pitch);
 }
 
 VOID APIENTRY a740_create_resource(
@@ -876,12 +839,13 @@ VOID APIENTRY a740_create_resource(
             a740_send_scanout_hint(device, 0u);
 
         if (SUCCEEDED(hr) && try_ubwc_scanout) {
-            uint32_t pix_off = 0u, pix_pitch = 0u, flag_pitch = 0u, total_bytes = 0u;
-            if (a740_query_bo_ubwc_meta(device, gem_bo, &pix_off, &pix_pitch, &flag_pitch, &total_bytes) &&
-                total_bytes <= alloc_size) {
+            if (a740_query_bo_ubwc_meta(device, gem_bo, &desc, alloc_size, &ubwc_pix_pitch)) {
                 ubwc_active = true;
-                ubwc_pix_pitch = pix_pitch;
             } else {
+                static LONG fallback_count;
+                if (InterlockedIncrement(&fallback_count) <= 4)
+                    A740_WARN("UBWC metadata unavailable or incompatible, using linear bo=%u %ux%u fmt=%u",
+                              gem_bo, desc.Width, desc.Height, (unsigned)desc.Format);
                 /* Turnip declined UBWC (e.g. TU_DEBUG=noubwc or mutable swap):
                  * seamlessly re-allocate as WC linear scanout surface! */
                 device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
