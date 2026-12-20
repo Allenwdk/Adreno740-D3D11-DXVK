@@ -319,6 +319,32 @@ static inline bool a740_d11_should_use_linear_shared_ex(
     return true;
 }
 
+static inline bool a740_d11_is_ubwc_scanout_eligible(
+    uint32_t width, uint32_t height,
+    uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
+    uint32_t dxgi_fmt, uint32_t d3d11_bind_flags, uint32_t cpu_access_flags,
+    uint32_t vidpn, uint32_t rotation)
+{
+    if (width < 16u || height == 0u || mip_levels != 1u || array_size != 1u || sample_count != 1u)
+        return false;
+    /* Disallow UAV / CPU-accessible / external DP / non-identity rotated primaries */
+    if ((d3d11_bind_flags & 0x80u /* D3D11_BIND_UNORDERED_ACCESS */) != 0u)
+        return false;
+    if (cpu_access_flags != 0u || vidpn != 0u || rotation > 1u)
+        return false;
+    switch (dxgi_fmt) {
+        case A740_DXGI_FORMAT_B8G8R8A8_UNORM:
+        case A740_DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case A740_DXGI_FORMAT_B8G8R8X8_UNORM:
+        case A740_DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case A740_DXGI_FORMAT_R8G8B8A8_UNORM:
+        case A740_DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static inline bool a740_d11_should_use_linear_shared(
     uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
     uint32_t dxgi_fmt, bool is_primary_or_present)
@@ -695,7 +721,14 @@ typedef struct A740WsiShellHook {
     uint32_t alloc_cursor;
     volatile int32_t current_slot;
     uint32_t gem_bo[A740_WSI_SHELL_MAX_BUFFERS];
+    uint32_t alloc_flags;
 } A740WsiShellHook;
+
+static inline uint32_t a740_d11_wsi_shell_alloc_flags(const A740WsiShellHook *h) {
+    if (!h || h->struct_size < (uint32_t)(offsetof(A740WsiShellHook, alloc_flags) + sizeof(uint32_t)))
+        return 0u;
+    return h->alloc_flags;
+}
 
 static inline bool a740_d11_wsi_shell_valid(const A740WsiShellHook *h) {
     return h != NULL &&
