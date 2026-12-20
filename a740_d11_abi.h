@@ -327,10 +327,10 @@ static inline bool a740_d11_is_ubwc_scanout_eligible(
 {
     if (width < 16u || height == 0u || mip_levels != 1u || array_size != 1u || sample_count != 1u)
         return false;
-    /* Disallow UAV / CPU-accessible / external DP / non-identity rotated primaries */
+    /* Disallow UAV / CPU-accessible / unsupported VidPn / non-identity rotated primaries */
     if ((d3d11_bind_flags & 0x80u /* D3D11_BIND_UNORDERED_ACCESS */) != 0u)
         return false;
-    if (cpu_access_flags != 0u || vidpn != 0u || rotation > 1u)
+    if (cpu_access_flags != 0u || vidpn > 1u || rotation > 1u)
         return false;
     switch (dxgi_fmt) {
         case A740_DXGI_FORMAT_B8G8R8A8_UNORM:
@@ -339,6 +339,7 @@ static inline bool a740_d11_is_ubwc_scanout_eligible(
         case A740_DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
         case A740_DXGI_FORMAT_R8G8B8A8_UNORM:
         case A740_DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case A740_DXGI_FORMAT_R10G10B10A2_UNORM:
             return true;
         default:
             return false;
