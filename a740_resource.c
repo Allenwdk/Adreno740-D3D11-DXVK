@@ -554,6 +554,12 @@ static bool a740_is_shared_ddi_misc(UINT misc_flags) {
 #ifndef TOPAZGPU_NR_SCANOUT_HINT
 #define TOPAZGPU_NR_SCANOUT_HINT 0x1004u
 #endif
+#ifndef TOPAZGPU_NR_DPU_UBWC_INFO
+#define TOPAZGPU_NR_DPU_UBWC_INFO 0x1009u
+#endif
+#ifndef TOPAZGPU_ALLOC_F_UBWC
+#define TOPAZGPU_ALLOC_F_UBWC 0x10u
+#endif
 
 static void a740_send_scanout_hint(A740D11Device *device, uint32_t enable) {
     if (!device || !device->base.pAdapter || !device->base.pAdapter->hRTAdapter.handle ||
@@ -571,6 +577,68 @@ static void a740_send_scanout_hint(A740D11Device *device, uint32_t enable) {
     cb.pPrivateDriverData    = &esc;
     cb.PrivateDriverDataSize = sizeof(esc);
     (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
+}
+
+static bool a740_query_dpu_ubwc_ready(A740D11Device *device) {
+    const char *env = getenv("ADRENO_DPU_UBWC");
+    if (env != NULL && env[0] == '0' && env[1] == '\0')
+        return false;
+    if (!device || !device->base.pAdapter || !device->base.pAdapter->hRTAdapter.handle ||
+        !device->base.KTCallbacks.pfnEscapeCb)
+        return false;
+    struct {
+        uint32_t ready;
+        uint32_t scanout_eligible;
+        uint32_t ubwc_dec_version;
+        uint32_t ubwc_static;
+        uint32_t ubwc_ctrl2;
+        uint32_t ubwc_pred_mode;
+        uint32_t highest_bank_bit;
+        uint32_t ubwc_swizzle;
+        uint32_t ubwc_flips;
+        uint32_t ubwc_errors;
+        uint32_t ubwc_locked_out;
+        uint32_t last_error_status;
+        uint32_t reserved[4];
+    } info;
+    memset(&info, 0, sizeof(info));
+    struct topazgpu_escape esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.magic = TOPAZGPU_ESC_MAGIC;
+    esc.nr    = TOPAZGPU_NR_DPU_UBWC_INFO;
+    esc.size  = (uint32_t)sizeof(info);
+    D3DDDICB_ESCAPE cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.hDevice               = device->base.hRTDevice.handle;
+    cb.pPrivateDriverData    = &esc;
+    cb.PrivateDriverDataSize = sizeof(esc);
+    if (FAILED(device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb)))
+        return false;
+    if (esc.ret != 0)
+        return false;
+    memcpy(&info, esc.data, sizeof(info));
+    return info.ready != 0u && info.scanout_eligible != 0u && info.ubwc_locked_out == 0u;
+}
+
+static bool a740_query_bo_ubwc_meta(
+    A740D11Device *device, uint32_t gem_bo,
+    const D3D11_TEXTURE2D_DESC1 *desc, uint64_t size, uint32_t *pitch)
+{
+    if (!device || gem_bo == 0u || !device->base.pAdapter || !device->base.pAdapter->hRTAdapter.handle ||
+        !device->base.KTCallbacks.pfnEscapeCb)
+        return false;
+    A740_UBWC_BO_META_WIRE meta;
+    struct topazgpu_escape esc;
+    a740_d11_ubwc_query(&esc, gem_bo, &meta);
+    D3DDDICB_ESCAPE cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.hDevice               = device->base.hRTDevice.handle;
+    cb.pPrivateDriverData    = &esc;
+    cb.PrivateDriverDataSize = sizeof(esc);
+    if (FAILED(device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb)))
+        return false;
+    return a740_d11_ubwc_result(&esc, &meta, desc->Width, desc->Height,
+                                (uint32_t)desc->Format, size, pitch);
 }
 
 VOID APIENTRY a740_create_resource(
@@ -634,6 +702,7 @@ VOID APIENTRY a740_create_resource(
             return;
         }
 
+        bool shell_ubwc = (a740_d11_wsi_shell_alloc_flags(device->wsi_shell) & TOPAZGPU_ALLOC_F_UBWC) != 0u;
         struct topazgpu_alloc ta;
         if (!a740_d11_pack_alloc(
                 &ta, resource->base.Width, resource->base.Height,
@@ -641,7 +710,7 @@ VOID APIENTRY a740_create_resource(
                 gem_bo, device->wsi_shell->bo_offset, (uint64_t)device->wsi_shell->size,
                 0u, 0u, 1u, 1u, 1u,
                 is_primary, is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u,
-                false)) {
+                shell_ubwc)) {
             A740_ERR("CreateResource(WSI shell): topazgpu_alloc pack failed (%ux%u pitch=%u sz=%u bo=%u)",
                      resource->base.Width, resource->base.Height,
                      device->wsi_shell->pitch, device->wsi_shell->size, gem_bo);
@@ -657,6 +726,8 @@ VOID APIENTRY a740_create_resource(
         }
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
+        if (shell_ubwc)
+            ta.flags |= TOPAZGPU_ALLOC_F_UBWC;
 
         D3DDDI_ALLOCATIONINFO2 ai = {0};
         ai.pPrivateDriverData    = &ta;
@@ -683,7 +754,7 @@ VOID APIENTRY a740_create_resource(
         resource->gem_bo             = gem_bo;
         resource->wsi_slot           = slot;
         resource->owns_km_alloc      = TRUE;
-        resource->is_optimal_shared  = FALSE;
+        resource->is_optimal_shared  = shell_ubwc ? TRUE : FALSE;
 
         whr = a740_make_resident(device, ai.hAllocation);
         if (FAILED(whr)) {
@@ -722,10 +793,23 @@ VOID APIENTRY a740_create_resource(
     if (pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
         (is_primary || bind_present || is_shared)) {
         uint32_t shared_misc = a740_ddi_shared_misc_flags(pArgs->MiscFlags);
+        bool is_scanout_candidate = is_primary || bind_present ||
+                                    (shared_misc & A740_D3D11_MISC_SHARED_DISPLAYABLE) != 0u;
         bool use_linear = a740_d11_should_use_linear_shared_ex(
             resource->base.MipLevels, resource->base.ArraySize,
             resource->base.SampleDesc.Count, (uint32_t)resource->base.Format,
             is_primary || bind_present, shared_misc);
+        bool try_ubwc_scanout = is_scanout_candidate &&
+            a740_d11_is_ubwc_scanout_eligible(
+                resource->base.Width, resource->base.Height,
+                resource->base.MipLevels, resource->base.ArraySize,
+                resource->base.SampleDesc.Count, (uint32_t)resource->base.Format,
+                bind, cpu_access,
+                is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u,
+                is_primary ? (uint32_t)pArgs->pPrimaryDesc->ModeDesc.Rotation : 1u) &&
+            a740_query_dpu_ubwc_ready(device);
+        if (try_ubwc_scanout)
+            use_linear = false;
 
         D3D11_TEXTURE2D_DESC1 desc = {
             .Width          = resource->base.Width,
@@ -743,9 +827,9 @@ VOID APIENTRY a740_create_resource(
 
         uint32_t gem_bo = 0;
         uint64_t alloc_size = 0;
-        bool want_scanout_wc = (is_primary || bind_present ||
-                                (shared_misc & A740_D3D11_MISC_SHARED_DISPLAYABLE) != 0u) &&
-                               use_linear;
+        bool ubwc_active = false;
+        uint32_t ubwc_pix_pitch = 0u;
+        bool want_scanout_wc = is_scanout_candidate && (use_linear || try_ubwc_scanout);
         if (want_scanout_wc)
             a740_send_scanout_hint(device, 1u);
         hr = a740_create_or_import_vk_image(
@@ -755,13 +839,39 @@ VOID APIENTRY a740_create_resource(
             &resource->vk_memory, &resource->vk_image, &gem_bo, &alloc_size);
         if (want_scanout_wc)
             a740_send_scanout_hint(device, 0u);
+
+        if (SUCCEEDED(hr) && try_ubwc_scanout) {
+            if (a740_query_bo_ubwc_meta(device, gem_bo, &desc, alloc_size, &ubwc_pix_pitch)) {
+                ubwc_active = true;
+            } else {
+                static LONG fallback_count;
+                if (InterlockedIncrement(&fallback_count) <= 4)
+                    A740_WARN("UBWC metadata unavailable or incompatible, using linear bo=%u %ux%u fmt=%u",
+                              gem_bo, desc.Width, desc.Height, (unsigned)desc.Format);
+                /* Turnip declined UBWC (e.g. TU_DEBUG=noubwc or mutable swap):
+                 * seamlessly re-allocate as WC linear scanout surface! */
+                device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
+                device->vk_FreeMemory(device->vk_dev, resource->vk_memory, NULL);
+                resource->vk_image = VK_NULL_HANDLE;
+                resource->vk_memory = VK_NULL_HANDLE;
+                gem_bo = 0u;
+                alloc_size = 0u;
+                use_linear = true;
+                try_ubwc_scanout = false;
+                a740_send_scanout_hint(device, 1u);
+                hr = a740_create_or_import_vk_image(
+                    device, &desc, VK_IMAGE_TILING_LINEAR, NULL, 0u,
+                    &resource->vk_memory, &resource->vk_image, &gem_bo, &alloc_size);
+                a740_send_scanout_hint(device, 0u);
+            }
+        }
         if (FAILED(hr)) {
             free(init_data);
             tritonSetError(&device->base, hr);
             return;
         }
 
-        uint32_t pitch0 = 0, off0 = 0, pitch1 = 0, off1 = 0;
+        uint32_t pitch0 = ubwc_active ? ubwc_pix_pitch : 0u, off0 = 0, pitch1 = 0, off1 = 0;
         if (use_linear) {
             VkImageSubresource sub0 = {
                 .aspectMask = a740_d11_is_planar_yuv((uint32_t)desc.Format)
@@ -818,6 +928,8 @@ VOID APIENTRY a740_create_resource(
         }
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
+        if (ubwc_active)
+            ta.flags |= TOPAZGPU_ALLOC_F_UBWC;
         if (!use_linear && (bind & D3D11_BIND_UNORDERED_ACCESS))
             ta.reserved[4] |= A740_D11_ALLOC_OPT_STORAGE_BIT;
 

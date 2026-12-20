@@ -17,16 +17,14 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__has_include)
-#  if __has_include("../../kmd/src/adreno740_escape.h")
-#    include "../../kmd/src/adreno740_escape.h"
-#  elif __has_include("adreno740_escape.h")
-#    include "adreno740_escape.h"
-#  else
-#    include "../../kmd/src/adreno740_escape.h"
-#  endif
+#if defined(__has_include) && __has_include("adreno740_escape.h")
+#  include "adreno740_escape.h"
+#  include "msm_drm_k.h"
+#  include "disp_ubwc.h"
 #else
 #  include "../../kmd/src/adreno740_escape.h"
+#  include "../../kmd/src/msm_drm_k.h"
+#  include "../../kmd/src/disp_ubwc.h"
 #endif
 
 #ifdef __cplusplus
@@ -319,6 +317,33 @@ static inline bool a740_d11_should_use_linear_shared_ex(
     return true;
 }
 
+static inline bool a740_d11_is_ubwc_scanout_eligible(
+    uint32_t width, uint32_t height,
+    uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
+    uint32_t dxgi_fmt, uint32_t d3d11_bind_flags, uint32_t cpu_access_flags,
+    uint32_t vidpn, uint32_t rotation)
+{
+    if (width < 16u || height == 0u || mip_levels != 1u || array_size != 1u || sample_count != 1u)
+        return false;
+    /* Disallow UAV / CPU-accessible / unsupported VidPn / non-identity rotated primaries */
+    if ((d3d11_bind_flags & 0x80u /* D3D11_BIND_UNORDERED_ACCESS */) != 0u)
+        return false;
+    if (cpu_access_flags != 0u || vidpn > 1u || rotation > 1u)
+        return false;
+    switch (dxgi_fmt) {
+        case A740_DXGI_FORMAT_B8G8R8A8_UNORM:
+        case A740_DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case A740_DXGI_FORMAT_B8G8R8X8_UNORM:
+        case A740_DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case A740_DXGI_FORMAT_R8G8B8A8_UNORM:
+        case A740_DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case A740_DXGI_FORMAT_R10G10B10A2_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static inline bool a740_d11_should_use_linear_shared(
     uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
     uint32_t dxgi_fmt, bool is_primary_or_present)
@@ -422,6 +447,42 @@ static inline void a740_d11_alloc_unpack_dims(
     if (out_mips) *out_mips = mips;
     if (out_array) *out_array = arr;
     if (out_samples) *out_samples = samples;
+}
+
+/* Use the KMD wire types and opcode: GEM_NEW and GEM_INFO accept different
+ * payloads, but the escape dispatcher only checks the minimum size. */
+static inline void a740_d11_ubwc_query(struct topazgpu_escape *esc, uint32_t bo,
+                                      A740_UBWC_BO_META_WIRE *meta)
+{
+    struct drm_msm_gem_info req;
+    memset(&req, 0, sizeof(req));
+    memset(meta, 0, sizeof(*meta));
+    req.handle = bo;
+    req.info = MSM_INFO_GET_METADATA;
+    req.value = (uintptr_t)meta;
+    req.len = sizeof(*meta);
+    memset(esc, 0, sizeof(*esc));
+    esc->magic = TOPAZGPU_ESC_MAGIC;
+    esc->nr = DRM_COMMAND_BASE + DRM_MSM_GEM_INFO;
+    esc->size = sizeof(req);
+    memcpy(esc->data, &req, sizeof(req));
+}
+
+static inline bool a740_d11_ubwc_result(const struct topazgpu_escape *esc,
+                                        const A740_UBWC_BO_META_WIRE *meta,
+                                        uint32_t width, uint32_t height, uint32_t dxgi_fmt,
+                                        uint64_t size, uint32_t *pitch)
+{
+    struct drm_msm_gem_info req;
+    A740_DPU9_UBWC_LAYOUT layout;
+    memcpy(&req, esc->data, sizeof(req));
+    if (esc->ret || req.len < sizeof(*meta) ||
+        !a740_dpu9_validate_bo_ubwc((const uint8_t *)meta, sizeof(*meta), size, 0,
+                                    width, height, a740_d11_d3dfmt_from_dxgi(dxgi_fmt),
+                                    0, &layout))
+        return false;
+    *pitch = layout.pixel_pitch;
+    return true;
 }
 
 /* Exact 64-bit bounds check matching Adreno740/kmd/src/ddi.c TgCreateAllocation */
@@ -710,7 +771,14 @@ typedef struct A740WsiShellHook {
     uint32_t alloc_cursor;
     volatile int32_t current_slot;
     uint32_t gem_bo[A740_WSI_SHELL_MAX_BUFFERS];
+    uint32_t alloc_flags;
 } A740WsiShellHook;
+
+static inline uint32_t a740_d11_wsi_shell_alloc_flags(const A740WsiShellHook *h) {
+    if (!h || h->struct_size < (uint32_t)(offsetof(A740WsiShellHook, alloc_flags) + sizeof(uint32_t)))
+        return 0u;
+    return h->alloc_flags;
+}
 
 static inline bool a740_d11_wsi_shell_valid(const A740WsiShellHook *h) {
     return h != NULL &&

@@ -857,6 +857,19 @@ static void test_wsi_zero_copy_shell_contract(void) {
         CHECK(slot == i && bo == 201u + i);
     }
     CHECK(!a740_d11_wsi_shell_pop_bo(&h, 1920u, 1080u, &slot, &bo));
+    h.alloc_flags = 0x10u; /* TOPAZGPU_ALLOC_F_UBWC */
+    CHECK(a740_d11_wsi_shell_alloc_flags(&h) == 0x10u);
+    CHECK(a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 1u));
+    CHECK(a740_d11_is_ubwc_scanout_eligible(1920u, 1080u, 1u, 1u, 1u, A740_DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0x20u, 0u, 0u, 1u));
+    CHECK(a740_d11_is_ubwc_scanout_eligible(3840u, 2160u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 1u, 1u));       /* DP vidpn=1 accepted */
+    CHECK(a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_R10G10B10A2_UNORM, 0x20u, 0u, 0u, 1u));    /* 10-bit A2B10G10R10 accepted */
+    CHECK(a740_d11_is_ubwc_scanout_eligible(3840u, 2160u, 1u, 1u, 1u, A740_DXGI_FORMAT_R10G10B10A2_UNORM, 0x20u, 0u, 1u, 1u));    /* DP 10-bit accepted */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x80u, 0u, 0u, 1u));      /* UAV rejected */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 2u, 1u));      /* vidpn>=2 rejected */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_R16G16B16A16_FLOAT, 0x20u, 0u, 0u, 1u));  /* FP16 rejected on DPU9 UBWC */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 2u));      /* Rotated rejected */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_NV12, 0x20u, 0u, 0u, 1u));                /* NV12 rejected */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible(15u, 64u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 1u));          /* <16 width rejected */
     g_tests_run++;
 }
 
@@ -989,7 +1002,42 @@ static void test_dxva_synth_hevc_sps_rps_and_ltrp_rewrite(void) {
     g_tests_run++;
 }
 
+static void test_dwm_ubwc_metadata(void) {
+    const uint32_t fmt = A740_DXGI_FORMAT_B8G8R8A8_UNORM;
+    CHECK(a740_d11_is_ubwc_scanout_eligible(3048, 2032, 1, 1, 1, fmt, 0x28, 0, 0, 1));
+    const A740_UBWC_BO_META_WIRE exported = {
+        0x0500000000000001ULL, 0x34574255, 1, 3048, 2032,
+        98304, 12288, 192, 25067520, 1, 0
+    };
+    struct topazgpu_escape esc;
+    struct drm_msm_gem_info req;
+    A740_UBWC_BO_META_WIRE reply;
+    a740_d11_ubwc_query(&esc, 36, &reply);
+    CHECK(esc.magic == TOPAZGPU_ESC_MAGIC && esc.nr == 0x43 && esc.size == 24);
+    memcpy(&req, esc.data, sizeof(req));
+    CHECK(req.handle == 36 && req.info == 7 && req.len == 48 && !req.pad);
+    memcpy((void *)(uintptr_t)req.value, &exported, req.len);
+    uint32_t pitch = 0;
+    CHECK(a740_d11_ubwc_result(&esc, &reply, 3048, 2032, fmt, exported.total_bytes, &pitch));
+    struct topazgpu_alloc ta;
+    CHECK(a740_d11_pack_alloc(&ta, 3048, 2032, pitch, fmt, 36, 0, exported.total_bytes,
+                              0, 0, 1, 1, 1, true, 0, true));
+    CHECK(ta.format == 21 && ta.pitch == 12288 && ta.size == 25067520 &&
+          ta.bo_offset == 0 && a740_d11_alloc_is_optimal(&ta));
+    CHECK(!a740_d11_ubwc_result(&esc, &reply, 3048, 2032, fmt, 24969216, &pitch));
+    reply.flags = 0;
+    CHECK(!a740_d11_ubwc_result(&esc, &reply, 3048, 2032, fmt, exported.total_bytes, &pitch));
+    reply = exported;
+    reply.pixel_offset -= 4096;
+    CHECK(!a740_d11_ubwc_result(&esc, &reply, 3048, 2032, fmt, exported.total_bytes, &pitch));
+    req.len = 8;
+    memcpy(esc.data, &req, sizeof(req));
+    CHECK(!a740_d11_ubwc_result(&esc, &exported, 3048, 2032, fmt, exported.total_bytes, &pitch));
+    g_tests_run++;
+}
+
 int main(void) {
+    test_dwm_ubwc_metadata();
     test_kmd_alloc_abi_and_codec_enum_alignment();
     test_optimal_shared_tiling_and_storage_bit();
     test_format_support_and_srgb_display();
