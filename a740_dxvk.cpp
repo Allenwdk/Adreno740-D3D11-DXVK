@@ -89,6 +89,14 @@ struct A740DxvkVideoBridge {
 
     uint32_t copyW = std::min<uint32_t>(dstWidth ? dstWidth : desc->Width, desc->Width) & ~1u;
     uint32_t copyH = std::min<uint32_t>(dstHeight ? dstHeight : desc->Height, desc->Height) & ~1u;
+    /* FFmpeg's HEVC Main10 frame texture can be 1152 rows tall (e.g. 1920x1152)
+     * while the Iris zero-copy buffer is allocated for outHeight=1088. A copy
+     * clamped only to the destination height reads past the UV plane (needEnd >
+     * source size), returns E_INVALIDARG, and D3D11 turns that into
+     * DXGI_ERROR_DRIVER_INTERNAL_ERROR then device removed. Never copy more
+     * source rows than the Iris buffer actually contains. */
+    if (srcHeight < copyH)
+      copyH = srcHeight & ~1u;
     if (copyW == 0u || copyH == 0u)
       return S_OK;
 
