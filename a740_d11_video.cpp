@@ -342,10 +342,14 @@ static VOID APIENTRY Video_GetDecoderConfig(
     uint32_t codec = A740_IRIS_CODEC_H264;
     if (pDesc)
         (void)a740_d11_video_profile_to_codec(&pDesc->Guid, &codec, NULL);
-    /* Microsoft DXVA spec: VP9 & AV1 require ConfigBitstreamRaw = 1 (complete frame
-     * bitstream); H.264 & HEVC short-format VLD use ConfigBitstreamRaw = 2. */
+    /* FFmpeg's D3D11VA config selector accepts ConfigBitstreamRaw=1 for every
+     * codec but only accepts 2 for H.264 (libavcodec/dxva2.c). Report 1 for
+     * HEVC as well as VP9/AV1 so FFmpeg/VLC can use this D3D11VA decoder; the
+     * UMD's Iris submission path does not branch on this field and sends the
+     * same PICTURE_PARAMETERS/BITSTREAM/SLICE_CONTROL buffers either way.
+     * Keep H.264 at 2 for compatibility with its existing players. */
     pConfig->ConfigBitstreamRaw =
-        (codec == A740_IRIS_CODEC_VP9 || codec == A740_IRIS_CODEC_AV1) ? 1u : 2u;
+        (codec == A740_IRIS_CODEC_H264) ? 2u : 1u;
     pConfig->ConfigMinRenderTargetBuffCount = 4u;
 }
 
